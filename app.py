@@ -72,6 +72,34 @@ PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_MODEL_DIR = PROJECT_DIR / "models" / "robot_panel"
 SETTINGS_PATH = PROJECT_DIR / "monitor_settings.json"
 IMGSZ_CHOICES = (256, 320, 480, 640, 960)
+
+
+@dataclass(frozen=True)
+class PowerMode:
+    """Caps the work per second. Heat on a Pi is mostly AI inferences × their cost."""
+
+    name: str
+    ai_hz: float  # 0 = as fast as the model allows
+    render_fps: int
+    threads: int
+
+
+# Measured on a Pi 4 (NCNN, 320px): one inference costs ~190 ms of CPU on one thread
+# and ~250 ms on two, so the frugal modes trade ~40 ms of latency for a cooler CPU.
+# Drawing a frame costs ~20 ms of one core, far less than an inference, so the view
+# stays smooth in every mode and the AI rate carries the savings.
+POWER_MODES = {
+    "PERF": PowerMode("PERF", 0.0, 30, 2),
+    "BAL": PowerMode("BAL", 5.0, 20, 1),
+    "ECO": PowerMode("ECO", 2.0, 12, 1),
+}
+# The UI checks for a newly decoded camera frame this often and draws it at once.
+FRAME_POLL_MS = 5
+POWER_ORDER = tuple(POWER_MODES)
+# Step one mode down at THERMAL_HIGH °C and back up at THERMAL_LOW °C.
+THERMAL_HIGH = 75.0
+THERMAL_CRITICAL = 80.0
+THERMAL_LOW = 68.0
 ROI_TOP = 1 / 3
 ROI_BOTTOM = 2 / 3
 
@@ -86,10 +114,10 @@ class Profile:
     camera_fps: int
     render_fps: int
     default_imgsz: int
-    infer_every: int
     stabilize: bool
     window: tuple[int, int]
     fullscreen: bool
+    power: str
 
 
 PROFILES = {
@@ -100,22 +128,22 @@ PROFILES = {
         camera_fps=30,
         render_fps=30,
         default_imgsz=960,
-        infer_every=1,
         stabilize=True,
         window=(1280, 800),
         fullscreen=False,
+        power="PERF",
     ),
     "pi": Profile(
         name="pi",
         camera_width=640,
         camera_height=480,
         camera_fps=30,
-        render_fps=24,
+        render_fps=30,
         default_imgsz=320,
-        infer_every=2,
         stabilize=False,
         window=(1024, 600),
         fullscreen=True,
+        power="BAL",
     ),
 }
 
@@ -166,6 +194,46 @@ def as_int(value: object, default: int) -> int:
 
 def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
+
+
+def vnc_viewer_count(socket_path: str) -> int | None:
+    """Counts clients connected to the remote screen's VNC unix socket."""
+    try:
+        lines = Path("/proc/net/unix").read_text().splitlines()[1:]
+    except OSError:
+        return None
+    count = 0
+    for line in lines:
+        fields = line.split()
+        # Accepted server-side sockets keep the bound path and are in state 03 (connected).
+        if len(fields) >= 8 and fields[5] == "03" and fields[7] == socket_path:
+            count += 1
+    return count
+
+
+def keep_camera_frame_rate(index: int) -> None:
+    """Stops UVC cameras from lowering their frame rate in dim light (Linux only).
+
+    With "exposure_dynamic_framerate" on, a Logitech C270 drops from 30 to 15 fps
+    indoors. A slightly darker image is a better trade for a driving camera.
+    """
+    if not sys.platform.startswith("linux"):
+        return
+    import fcntl
+    import struct
+
+    vidioc_s_ctrl = 0xC008561C  # _IOWR('V', 28, struct v4l2_control)
+    exposure_auto_priority = 0x009A0903
+    try:
+        device = os.open(f"/dev/video{index}", os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        fcntl.ioctl(device, vidioc_s_ctrl, struct.pack("Ii", exposure_auto_priority, 0))
+    except OSError:
+        pass  # The camera has no such control.
+    finally:
+        os.close(device)
 
 
 def cpu_temperature() -> float | None:
@@ -324,6 +392,9 @@ class CameraWorker(threading.Thread):
         self.message = "CONNECTING"
         self.stopped = threading.Event()
         self.failures = 0
+        # grab() only dequeues the USB buffer; retrieve() does the MJPG decode.
+        # Decoding just the frames the UI will show saves a large share of a core.
+        self.decode_fps = float(profile.camera_fps)
 
     @staticmethod
     def _backend() -> int:
@@ -350,6 +421,7 @@ class CameraWorker(threading.Thread):
             capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.profile.camera_height)
             capture.set(cv2.CAP_PROP_FPS, self.profile.camera_fps)
             capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            keep_camera_frame_rate(self.index)
             return capture
         except cv2.error:
             if capture is not None:
@@ -370,6 +442,7 @@ class CameraWorker(threading.Thread):
 
     def run(self) -> None:
         capture: cv2.VideoCapture | None = None
+        next_decode = 0.0
         while not self.stopped.is_set():
             if capture is None:
                 capture = self._open()
@@ -381,7 +454,18 @@ class CameraWorker(threading.Thread):
                 self.failures = 0
 
             try:
-                ok, frame = capture.read()
+                ok = capture.grab()
+                frame = None
+                if ok:
+                    now = time.monotonic()
+                    interval = 1.0 / max(1.0, self.decode_fps)
+                    # Allow frames that arrive a little early; otherwise a camera running
+                    # at about the target rate would lose every other frame to jitter.
+                    if now < next_decode - 0.4 * interval:
+                        self.failures = 0
+                        continue
+                    next_decode = max(now, next_decode + interval)
+                    ok, frame = capture.retrieve()
             except cv2.error:
                 ok, frame = False, None
             if not ok or frame is None:
@@ -408,9 +492,13 @@ class CameraWorker(threading.Thread):
 
 
 class InferenceWorker(threading.Thread):
-    """Loads YOLO in the background and always returns the newest result."""
+    """Loads the detector in the background and always works on the newest frame.
 
-    def __init__(self, model_path: Path) -> None:
+    An NCNN export runs through detector.py, which avoids importing PyTorch on the
+    Pi. Other formats fall back to Ultralytics.
+    """
+
+    def __init__(self, model_path: Path, threads: int) -> None:
         super().__init__(name="yolo-inference", daemon=True)
         self.model_path = model_path
         self.requests: queue.Queue = queue.Queue(maxsize=1)
@@ -420,12 +508,24 @@ class InferenceWorker(threading.Thread):
         self.error = ""
         self.class_names: tuple[str, ...] = ()
         self.latency_ms = 0.0
-        self.is_torch = model_path.suffix == ".pt"
+        self.backend = ""
+        self.fixed_imgsz: int | None = None
+        self.busy = False
+        self.threads = threads
+        self._applied_threads = 0
+        self._ncnn = None
+        self._torch = None
 
     def submit(self, generation: int, frame: np.ndarray, confidence: float, imgsz: int) -> None:
-        # The UI is the only producer. Skip copying frames we cannot queue.
-        if not self.requests.full():
+        # Replace any waiting frame so the worker always starts on the newest one.
+        try:
+            self.requests.get_nowait()
+        except queue.Empty:
+            pass
+        try:
             self.requests.put_nowait((generation, frame.copy(), confidence, imgsz))
+        except queue.Full:
+            pass
 
     def _publish(self, generation: int, detections: list[tuple[int, int, int, int, str, float]]) -> None:
         while True:
@@ -438,29 +538,84 @@ class InferenceWorker(threading.Thread):
         except queue.Full:
             pass
 
+    def _apply_threads(self) -> None:
+        threads = max(1, self.threads)
+        if threads == self._applied_threads:
+            return
+        self._applied_threads = threads
+        if self._ncnn is not None:
+            self._ncnn.set_threads(threads)
+        elif self._torch is not None:
+            # PyTorch keeps its previous default (half the cores, up to 4) unless a frugal mode asks for one.
+            self._torch.set_num_threads(1 if threads == 1 else max(1, min(4, (os.cpu_count() or 2) // 2)))
+
+    def _load(self) -> None:
+        path = self.model_path
+        if path.is_dir() and path.name.endswith("_ncnn_model"):
+            try:
+                from detector import NcnnDetector
+
+                self._ncnn = NcnnDetector(path, max(1, self.threads))
+                self.class_names = self._ncnn.class_names
+                self.fixed_imgsz = self._ncnn.imgsz
+                self.backend = "NCNN"
+                self._applied_threads = max(1, self.threads)
+                self._ncnn.detect(np.zeros((240, 320, 3), dtype=np.uint8), 0.5)  # warm-up
+                return
+            except Exception as error:
+                fallback = path.with_name(path.name.removesuffix("_ncnn_model") + ".pt")
+                if not fallback.exists():
+                    raise
+                print(f"NCNN unavailable ({error}); falling back to {fallback.name}", file=sys.stderr)
+                path = fallback
+
+        import torch
+
+        self._torch = torch
+        self._apply_threads()
+
+        from ultralytics import YOLO
+
+        self.model = YOLO(str(path))
+        names = getattr(self.model, "names", {})
+        if isinstance(names, dict):
+            self.class_names = tuple(str(name) for _, name in sorted(names.items()))
+        else:
+            self.class_names = tuple(str(name) for name in names)
+        self.backend = "TORCH" if path.suffix == ".pt" else path.suffix.lstrip(".").upper() or "YOLO"
+        # Warm up so the first real detection does not spike the frame time.
+        try:
+            warmup = np.zeros((320, 320, 3), dtype=np.uint8)
+            self.model.predict(warmup, imgsz=320, verbose=False, rect=True)
+        except Exception:
+            pass
+
+    def _predict(self, frame: np.ndarray, confidence: float, imgsz: int) -> list[tuple[int, int, int, int, str, float]]:
+        if self._ncnn is not None:
+            return self._ncnn.detect(frame, confidence, max_det=20)
+        result = self.model.predict(
+            frame,
+            conf=confidence,
+            imgsz=imgsz,
+            verbose=False,
+            max_det=20,
+            rect=True,
+            device="cpu" if self.backend == "TORCH" else None,
+        )[0]
+        detections: list[tuple[int, int, int, int, str, float]] = []
+        if result.boxes is not None:
+            names = result.names
+            for box in result.boxes:
+                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                class_id = int(box.cls[0].item())
+                detections.append(
+                    (x1, y1, x2 - x1, y2 - y1, str(names[class_id]), float(box.conf[0].item()))
+                )
+        return detections
+
     def run(self) -> None:
         try:
-            import torch
-
-            # Leave cores for the camera/UI; oversubscription is worse than fewer threads.
-            threads = max(1, min(4, (os.cpu_count() or 2) // 2))
-            torch.set_num_threads(threads)
-
-            from ultralytics import YOLO
-
-            self.model = YOLO(str(self.model_path))
-            names = getattr(self.model, "names", {})
-            if isinstance(names, dict):
-                self.class_names = tuple(str(name) for _, name in sorted(names.items()))
-            else:
-                self.class_names = tuple(str(name) for name in names)
-
-            # Warm up so the first real detection does not spike the frame time.
-            try:
-                warmup = np.zeros((320, 320, 3), dtype=np.uint8)
-                self.model.predict(warmup, imgsz=320, verbose=False, rect=True)
-            except Exception:
-                pass
+            self._load()
             self.state = "ready"
         except Exception as error:  # Model problems must not take the camera UI down.
             self.error = str(error)
@@ -469,36 +624,22 @@ class InferenceWorker(threading.Thread):
 
         while not self.stopped.is_set():
             try:
-                generation, frame, confidence, imgsz = self.requests.get(timeout=0.1)
+                generation, frame, confidence, imgsz = self.requests.get(timeout=0.2)
             except queue.Empty:
                 continue
+            self.busy = True
             started = time.perf_counter()
             try:
-                result = self.model.predict(
-                    frame,
-                    conf=confidence,
-                    imgsz=imgsz,
-                    verbose=False,
-                    max_det=20,
-                    rect=True,
-                    device="cpu" if self.is_torch else None,
-                )[0]
-                detections: list[tuple[int, int, int, int, str, float]] = []
-                if result.boxes is not None:
-                    names = result.names
-                    for box in result.boxes:
-                        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-                        class_id = int(box.cls[0].item())
-                        class_name = str(names[class_id])
-                        detections.append(
-                            (x1, y1, x2 - x1, y2 - y1, class_name, float(box.conf[0].item()))
-                        )
+                self._apply_threads()
+                detections = self._predict(frame, confidence, imgsz)
                 self.latency_ms = (time.perf_counter() - started) * 1000
                 self.error = ""
                 self._publish(generation, detections)
             except Exception as error:
                 # Keep the worker alive; a single bad frame should not stop the AI.
                 self.error = str(error)
+            finally:
+                self.busy = False
 
 
 class RobotControlMonitor(tk.Tk):
@@ -522,7 +663,12 @@ class RobotControlMonitor(tk.Tk):
         self.inference_size = as_int(settings.get("inference_size"), profile.default_imgsz)
         if self.inference_size not in IMGSZ_CHOICES:
             self.inference_size = profile.default_imgsz
-        self.infer_every = int(clamp(as_float(settings.get("infer_every"), profile.infer_every), 1, 3))
+        power = str(settings.get("power_mode", profile.power)).upper()
+        self.power_mode = power if power in POWER_MODES else profile.power
+        self.thermal_steps = 0  # Extra steps toward ECO forced by temperature.
+        self._thermal_changed_at = 0.0
+        self._temperature: float | None = None
+        self._next_inference = 0.0
         self.guide_enabled = bool(settings.get("guide", True))
         self.stabilize_enabled = bool(settings.get("stabilization", profile.stabilize))
         focal_length = as_float(settings.get("focal_length_px"), 0.0)
@@ -531,6 +677,11 @@ class RobotControlMonitor(tk.Tk):
 
         self.detecting = True
         self.estopped = False
+        # launch-pi-remote.sh sets this. With no VNC viewer attached nobody can see the
+        # monitor, so camera, AI and drawing pause until someone connects.
+        self.vnc_socket = os.environ.get("ROBOT_MONITOR_VNC_SOCKET", "")
+        self.standby = False
+        self._idle_seconds = 0
         self.tracks: list[DetectionTrack] = []
         self.visible_tracks: list[DetectionTrack] = []
         self.selected_track: DetectionTrack | None = None
@@ -554,8 +705,6 @@ class RobotControlMonitor(tk.Tk):
         self._fps = 0.0
         self._fps_started = time.perf_counter()
         self._hud_due = 0.0
-        self._frame_interval = 1.0 / max(1, profile.render_fps)
-        self._infer_counter = 0
         self._save_job: str | None = None
         self._hint_job: str | None = None
         self._settings_visible = False
@@ -568,7 +717,7 @@ class RobotControlMonitor(tk.Tk):
         self._controller_ready = False
 
         self.model_path, self.model_label = resolve_model()
-        self.inference = InferenceWorker(self.model_path)
+        self.inference = InferenceWorker(self.model_path, self._effective_power().threads)
 
         self._build_ui()
         self._build_settings()
@@ -576,7 +725,7 @@ class RobotControlMonitor(tk.Tk):
         self._apply_window_mode()
         self._paint_toggles()
         self._set_video_message("CAMERA STARTING…")
-        self._refresh_choices()
+        self._apply_power()
         self._place_settings()
 
         self.protocol("WM_DELETE_WINDOW", self._close)
@@ -694,6 +843,10 @@ class RobotControlMonitor(tk.Tk):
         right.pack(side="right", padx=(4, 10), pady=4)
         self.controller_label = self._chip(right, "PAD ?", AMBER)
         self.controller_label.pack(side="left", padx=2)
+        self.power_label = self._chip(right, "PWR --", MUTED)
+        self.power_label.pack(side="left", padx=2)
+        self.power_label.configure(cursor="hand2")
+        self.power_label.bind("<Button-1>", lambda _event: self.cycle_power_mode())
         self.temp_label = self._chip(right, "--°C", MUTED)
         self.temp_label.pack(side="left", padx=2)
         self.clock_label = self._label(right, "", color=MUTED, size=self.fs_small, weight="bold")
@@ -748,7 +901,7 @@ class RobotControlMonitor(tk.Tk):
 
         self.hint_label = self._label(
             bottom,
-            "L2/R2 SELECT · A HIT · SPACE DETECT · G GUIDE · ESC STOP",
+            "L2/R2 SELECT · A HIT · SPACE DETECT · G GUIDE · P POWER · ESC STOP",
             color=MUTED,
             size=self.fs_small,
         )
@@ -822,16 +975,19 @@ class RobotControlMonitor(tk.Tk):
             button.pack(side="left", expand=True, fill="x", padx=1)
             self.imgsz_buttons[size] = button
 
-        # AI rate.
-        self._section(inner, "AI RATE")
-        rate_row = tk.Frame(inner, bg=PANEL)
-        rate_row.pack(fill="x", pady=(0, 6))
-        self.rate_buttons: dict[int, tk.Button] = {}
-        for value, text in ((1, "EVERY"), (2, "1/2"), (3, "1/3")):
-            button = self._button(rate_row, text, lambda number=value: self.set_infer_every(number),
+        # Power: caps AI rate, display rate and CPU threads together.
+        self._section(inner, "POWER")
+        power_row = tk.Frame(inner, bg=PANEL)
+        power_row.pack(fill="x", pady=(0, 2))
+        self.power_buttons: dict[str, tk.Button] = {}
+        for name in POWER_ORDER:
+            button = self._button(power_row, name, lambda value=name: self.set_power_mode(value),
                                   size=self.fs_small, padx=2, pady=2)
             button.pack(side="left", expand=True, fill="x", padx=1)
-            self.rate_buttons[value] = button
+            self.power_buttons[name] = button
+        self.power_detail_label = self._label(inner, "", color=MUTED, size=self.fs_small, anchor="w",
+                                              justify="left")
+        self.power_detail_label.pack(fill="x", pady=(0, 6))
 
         # Class filter (hidden for the single-class model).
         self.class_block = tk.Frame(inner, bg=PANEL)
@@ -942,6 +1098,7 @@ class RobotControlMonitor(tk.Tk):
         self.bind("<Key-g>", lambda _event: self._key(self.toggle_guide))
         self.bind("<Key-s>", lambda _event: self._key(self.toggle_stabilization))
         self.bind("<Key-f>", lambda _event: self._key(self.cycle_inference_size))
+        self.bind("<Key-p>", lambda _event: self._key(self.cycle_power_mode))
         self.bind("<Key-c>", lambda _event: self._key(self.calibrate_selected_target))
         self.bind("<Key-r>", lambda _event: self._key(self.resume_camera))
         if self.kiosk:
@@ -1094,12 +1251,12 @@ class RobotControlMonitor(tk.Tk):
     def _tick(self) -> None:
         if self._closing:
             return
-        started = time.perf_counter()
-        if not self.estopped:
+        if not self.estopped and not self.standby:
             self._sync_model()
             if self.camera is None and (self._retiring_camera is None or not self._retiring_camera.is_alive()):
                 self._retiring_camera = None
                 self.camera = CameraWorker(self.camera_index, self.profile)
+                self.camera.decode_fps = self._effective_power().render_fps
                 self.camera.start()
             if self.camera is not None:
                 stream, connected, message, seq, frame = self.camera.latest()
@@ -1114,16 +1271,25 @@ class RobotControlMonitor(tk.Tk):
             if time.monotonic() >= self._hud_due:
                 self._hud_due = time.monotonic() + 0.25
                 self._update_hud()
-        elapsed = time.perf_counter() - started
-        delay = max(1, int((self._frame_interval - elapsed) * 1000))
+        # The camera thread paces decoding; poll often so each new frame is drawn
+        # as soon as it exists instead of waiting for a fixed timer to come round.
+        delay = FRAME_POLL_MS
+        if self.standby:
+            delay = 500
+        elif self.estopped or self.camera is None or not self._cam_state or not self._cam_state[0]:
+            delay = max(delay, 100)  # Nothing to draw: wake up rarely.
         self.after(delay, self._tick)
 
     def _submit_inference(self, frame: np.ndarray) -> None:
-        if self.inference.state != "ready":
+        # Only hand over a frame when the worker is idle and the power mode allows it,
+        # so the AI never runs back-to-back on stale frames.
+        if self.inference.state != "ready" or self.inference.busy or not self.inference.requests.empty():
             return
-        self._infer_counter += 1
-        if self._infer_counter % self.infer_every:
+        now = time.monotonic()
+        if now < self._next_inference:
             return
+        hz = self._effective_power().ai_hz
+        self._next_inference = now + (1.0 / hz if hz > 0 else 0.0)
         self.inference.submit(self._inference_generation, frame, float(self.confidence.get()), self.inference_size)
 
     def _sync_model(self) -> None:
@@ -1143,6 +1309,9 @@ class RobotControlMonitor(tk.Tk):
             else:
                 self.class_block.pack_forget()
             self.model_error_label.configure(text="")
+            self.model_status_label.configure(text=f"MODEL  {self.model_label}  ·  {self.inference.backend}")
+            self._paint_toggles()
+            self._refresh_choices()
         elif state == "error":
             self.model_error_label.configure(text=f"MODEL ERROR\n{self.inference.error[:180]}")
         if state == "loading":
@@ -1184,9 +1353,12 @@ class RobotControlMonitor(tk.Tk):
         if text != self._last_clock:
             self._last_clock = text
             self.clock_label.configure(text=text)
+        self._check_viewers()
         temperature = cpu_temperature()
+        self._govern_temperature(temperature)
         if temperature is not None:
-            self.temp_label.configure(text=f"{temperature:.0f}°C", fg=AMBER if temperature >= 75 else MUTED)
+            color = RED if temperature >= THERMAL_CRITICAL else AMBER if temperature >= THERMAL_HIGH else MUTED
+            self.temp_label.configure(text=f"{temperature:.0f}°C", fg=color)
         self.after(1000, self._update_clock)
 
     # -------------------------------------------------------------- inference
@@ -1294,8 +1466,8 @@ class RobotControlMonitor(tk.Tk):
         self._draw_guide(canvas, view, frame_h, bool(visible))
         self._draw_targets(canvas, view, visible)
 
-        rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
-        image = Image.fromarray(rgb)
+        # Let PIL read BGR directly instead of converting a full frame with OpenCV.
+        image = Image.frombuffer("RGB", (width, height), np.ascontiguousarray(canvas), "raw", "BGR", 0, 1)
         # Reuse the Tk photo object; recreating it every frame is costly on a Pi.
         if self._photo is None or self._photo_size != (width, height):
             self._photo = ImageTk.PhotoImage(image)
@@ -1423,7 +1595,7 @@ class RobotControlMonitor(tk.Tk):
         self._hint_job = self.after(
             1400,
             lambda: self.hint_label.configure(
-                text="L2/R2 SELECT · A HIT · SPACE DETECT · G GUIDE · ESC STOP", fg=MUTED
+                text="L2/R2 SELECT · A HIT · SPACE DETECT · G GUIDE · P POWER · ESC STOP", fg=MUTED
             ),
         )
 
@@ -1450,7 +1622,10 @@ class RobotControlMonitor(tk.Tk):
         self._paint(self.detect_btn, self.detecting, "DETECT ON", "DETECT OFF", GREEN)
         self._paint(self.stabilize_btn, self.stabilize_enabled, "STAB ON", "STAB OFF", CYAN)
         self._paint(self.guide_btn, self.guide_enabled, "GUIDE ON", "GUIDE OFF", CYAN)
-        self.ai_btn.configure(text=f"AI {self.inference_size}")
+        self.ai_btn.configure(text=f"AI {self._model_imgsz()}")
+
+    def _model_imgsz(self) -> int:
+        return self.inference.fixed_imgsz or self.inference_size
 
     @staticmethod
     def _paint(button: tk.Button, enabled: bool, on_text: str, off_text: str, color: str) -> None:
@@ -1465,6 +1640,10 @@ class RobotControlMonitor(tk.Tk):
     def set_inference_size(self, size: int) -> None:
         if size not in IMGSZ_CHOICES:
             return
+        if self.inference.fixed_imgsz:
+            self._flash_hint(f"NCNN MODEL IS FIXED AT {self.inference.fixed_imgsz}px "
+                             "(export_pi_model.py --imgsz)", AMBER)
+            return
         self.inference_size = size
         self.ai_btn.configure(text=f"AI {size}")
         self._refresh_choices()
@@ -1477,10 +1656,83 @@ class RobotControlMonitor(tk.Tk):
             index = 0
         self.set_inference_size(IMGSZ_CHOICES[(index + 1) % len(IMGSZ_CHOICES)])
 
-    def set_infer_every(self, value: int) -> None:
-        self.infer_every = int(clamp(value, 1, 3))
+    # ------------------------------------------------------------------ power
+    def _effective_power(self) -> PowerMode:
+        index = min(len(POWER_ORDER) - 1, POWER_ORDER.index(self.power_mode) + self.thermal_steps)
+        mode = POWER_MODES[POWER_ORDER[index]]
+        render = min(mode.render_fps, self.profile.render_fps)
+        hz = mode.ai_hz
+        if self._temperature is not None and self._temperature >= THERMAL_CRITICAL:
+            hz = 1.0  # Last resort before the firmware throttles the CPU clock.
+        return PowerMode(mode.name, hz, render, mode.threads)
+
+    def _apply_power(self) -> None:
+        mode = self._effective_power()
+        self.inference.threads = mode.threads
+        if self.camera is not None:
+            self.camera.decode_fps = mode.render_fps
+        self._next_inference = 0.0
+        hot = self.thermal_steps > 0 or (mode.ai_hz == 1.0 and POWER_MODES[mode.name].ai_hz != 1.0)
+        text = f"PWR {mode.name}" + (" ▼HOT" if hot else "")
+        color = RED if hot else {"PERF": CYAN, "BAL": GREEN, "ECO": AMBER}[mode.name]
+        self.power_label.configure(text=text, fg=color)
+        rate = "max" if mode.ai_hz <= 0 else f"{mode.ai_hz:g}/s"
+        detail = f"AI {rate} · VIEW {mode.render_fps} fps · {mode.threads} thread{'s' if mode.threads > 1 else ''}"
+        if hot:
+            detail += f"\nTHERMAL: lowered from {self.power_mode}"
+        self.power_detail_label.configure(text=detail, fg=RED if hot else MUTED)
         self._refresh_choices()
+
+    def set_power_mode(self, name: str) -> None:
+        if name not in POWER_MODES:
+            return
+        self.power_mode = name
+        self._apply_power()
         self._schedule_save()
+
+    def cycle_power_mode(self) -> None:
+        index = POWER_ORDER.index(self.power_mode)
+        self.set_power_mode(POWER_ORDER[(index + 1) % len(POWER_ORDER)])
+        self._flash_hint(f"POWER {self.power_mode}", CYAN)
+
+    def _check_viewers(self) -> None:
+        if not self.vnc_socket or self.estopped:
+            return
+        viewers = vnc_viewer_count(self.vnc_socket)
+        if viewers is None:
+            return
+        if viewers:
+            self._idle_seconds = 0
+            if self.standby:
+                self.standby = False
+                self._cam_state = None
+                self.conn_label.configure(text="● LINK", fg=AMBER)
+                self._set_video_message("CAMERA CONNECTING…")
+            return
+        self._idle_seconds += 1
+        if not self.standby and self._idle_seconds >= 5:
+            self.standby = True
+            self._stop_camera()
+            self.conn_label.configure(text="● STANDBY", fg=MUTED)
+            self._set_video_message("STANDBY\nNo viewer connected — camera and AI are paused")
+            self.ai_label.configure(text="AI --", fg=MUTED)
+
+    def _govern_temperature(self, temperature: float | None) -> None:
+        """Steps toward ECO when hot, back toward the chosen mode once it cools."""
+        previous = (self.thermal_steps, self._temperature is not None and self._temperature >= THERMAL_CRITICAL)
+        self._temperature = temperature
+        if temperature is None:
+            return
+        now = time.monotonic()
+        limit = len(POWER_ORDER) - 1 - POWER_ORDER.index(self.power_mode)
+        if temperature >= THERMAL_HIGH and self.thermal_steps < limit and now - self._thermal_changed_at >= 10:
+            self.thermal_steps += 1
+            self._thermal_changed_at = now
+        elif temperature <= THERMAL_LOW and self.thermal_steps > 0 and now - self._thermal_changed_at >= 20:
+            self.thermal_steps -= 1
+            self._thermal_changed_at = now
+        if (self.thermal_steps, temperature >= THERMAL_CRITICAL) != previous:
+            self._apply_power()
 
     def _refresh_choices(self) -> None:
         for size, button in self.imgsz_buttons.items():
@@ -1488,10 +1740,17 @@ class RobotControlMonitor(tk.Tk):
             button.configure(bg=CYAN if active else PANEL_ALT, fg=DARK if active else TEXT,
                              activebackground=CYAN if active else PANEL_ALT,
                              activeforeground=DARK if active else TEXT)
-        for value, button in self.rate_buttons.items():
-            active = value == self.infer_every
-            button.configure(bg=CYAN if active else PANEL_ALT, fg=DARK if active else TEXT,
-                             activebackground=CYAN if active else PANEL_ALT,
+        fixed = self.inference.fixed_imgsz
+        for size, button in self.imgsz_buttons.items():
+            if fixed:
+                active = size == fixed
+                button.configure(state="normal" if active else "disabled",
+                                 bg=CYAN if active else PANEL, fg=DARK if active else LINE,
+                                 activebackground=CYAN if active else PANEL)
+        for name, button in self.power_buttons.items():
+            active = name == self.power_mode
+            button.configure(bg=GREEN if active else PANEL_ALT, fg=DARK if active else TEXT,
+                             activebackground=GREEN if active else PANEL_ALT,
                              activeforeground=DARK if active else TEXT)
 
     def _on_confidence(self, value: str) -> None:
@@ -1626,7 +1885,7 @@ class RobotControlMonitor(tk.Tk):
             "allowed_class": self.allowed_class,
             "max_aspect": round(float(self.max_aspect_ratio.get()), 2),
             "inference_size": self.inference_size,
-            "infer_every": self.infer_every,
+            "power_mode": self.power_mode,
             "guide": self.guide_enabled,
             "stabilization": self.stabilize_enabled,
             "panel_size_mm": self.panel_size_mm.get(),
@@ -1743,9 +2002,9 @@ def main() -> None:
     if args.windowed:
         fullscreen = False
 
-    # Limit OpenCV's thread pool on the Pi so it does not fight YOLO for cores.
+    # One thread is the most CPU-efficient for these small images (measured on a Pi 4).
     if profile.name == "pi":
-        cv2.setNumThreads(2)
+        cv2.setNumThreads(1)
 
     if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
         parser.exit(1, "No X display. On Raspberry Pi OS Lite, run ./launch-pi.sh from the local console.\n")

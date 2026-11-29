@@ -1,0 +1,19 @@
+description: Ultralytics best model trained on /mnt/hdd/LLM-Experiments/yolo-lab/datasets/unified-damage-panel-v1/data.yaml
+author: Ultralytics
+date: "2026-11-29T23:31:27.978082+09:00"
+version: "8.4.220"
+license: AGPL-3.0 License (https://ultralytics.com/license)
+docs: https://docs.ultralytics.com
+stride: 32
+task: detect
+head: Detect
+batch: 1
+imgsz:
+- 320
+- 320
+names:
+  0: Damage-Panel
+args:
+  quantize: null
+channels: 3
+end2end: false

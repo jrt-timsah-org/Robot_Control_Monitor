@@ -4,5 +4,23 @@
   "format": "ultralytics-pt",
   "source": "user-supplied /Users/takaaki.h/Downloads/best.pt (2026-10-21)",
   "sha256": "4822f4da9176ecc8a1ac5445ff8855ff065973d9fcb32c58d13efe6926d63341",
-  "classes": ["Damage-Panel"]
+  "classes": [
+    "Damage-Panel"
+  ],
+  "exports": [
+    {
+      "path": "best_ncnn_model/",
+      "format": "ncnn",
+      "imgsz": 320,
+      "precision": "fp32",
+      "made_from": "best.pt",
+      "tool": "ultralytics 8.4.220 export(format='ncnn', imgsz=320, half=False) on Raspberry Pi 4",
+      "checked": "Raw output matches best.pt within 0.002 px on the same 320x320 input; detections identical",
+      "files": {
+        "metadata.yaml": "71e41269c18b4a7ccfe0c6f8efb925de208592f1782680c5456df554df54006b",
+        "model.ncnn.bin": "a3eedff56504c190fa01654f590b7e94ea43dda3ecfa4ff160b727e21b7409b9",
+        "model.ncnn.param": "9111206e330f1c3cdf5ea3e17b7f2a1318fa8e6089a4512afb3602c2a7eb03a2"
+      }
+    }
+  ]
 }

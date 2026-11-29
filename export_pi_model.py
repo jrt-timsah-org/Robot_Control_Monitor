@@ -1,12 +1,17 @@
 """Export the damage-panel model to a Raspberry Pi friendly format.
 
-The app automatically prefers `best_ncnn_model/` over `best.onnx` and `best.pt`,
-so running this once is enough:
+The app prefers `best_ncnn_model/` over `best.onnx` and `best.pt`, and runs NCNN
+through detector.py without importing PyTorch. A 320px NCNN export ships with
+the project; re-export after replacing best.pt:
 
+    .venv/bin/python -m pip install pnnx
     .venv/bin/python export_pi_model.py --format ncnn --imgsz 320
 
-NCNN is the recommended runtime on a Pi 4/5. ONNX is useful for other edge
-runtimes. The exported files stay next to `models/robot_panel/best.pt`.
+The NCNN graph has the input size baked in, so the app runs it at exactly the
+exported size. On a Pi 4 one 320px inference costs ~190 ms of CPU and a 256px
+one ~120 ms. Smaller sizes lose accuracy on distant panels because best.pt was
+trained at 512px; check detections before switching. fp32 is used because fp16
+weights shift boxes by a few pixels without making inference faster on a Pi 4.
 """
 
 from __future__ import annotations
@@ -38,7 +43,7 @@ def main() -> None:
         output = model.export(format=fmt, imgsz=args.imgsz, half=False, dynamic=False)
         print(f"  wrote: {output}", flush=True)
 
-    print("Done. app.py will pick up the export automatically.")
+    print("Done. app.py will pick up the export automatically. Update models/robot_panel/model.json too.")
 
 
 if __name__ == "__main__":

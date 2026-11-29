@@ -48,7 +48,7 @@ esac
 case "$(tty 2>/dev/null || :)" in
     /dev/tty[0-9]*) ;;
     *)
-        printf 'Run this on the Pi local text console (tty1, tty2, etc.).\n' >&2
+        printf 'Run this on the Pi local text console (tty1, tty2, etc.). For SSH, use ./launch-pi-remote.sh.\n' >&2
         exit 1
         ;;
 esac

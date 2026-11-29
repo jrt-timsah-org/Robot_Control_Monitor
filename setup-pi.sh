@@ -1,14 +1,16 @@
 #!/bin/sh
 set -eu
 
+remote=false
 case "${1:-}" in
     -h|--help)
-        printf 'Usage: %s\nInstall the Robot Control Monitor on Raspberry Pi OS Lite (64-bit).\n' "$0"
+        printf 'Usage: %s [--remote]\nInstall the Robot Control Monitor on Raspberry Pi OS Lite (64-bit).\n' "$0"
         exit 0
         ;;
+    --remote) remote=true; shift ;;
 esac
 if [ "$#" -ne 0 ]; then
-    printf 'Usage: %s\n' "$0" >&2
+    printf 'Usage: %s [--remote]\n' "$0" >&2
     exit 2
 fi
 
@@ -35,9 +37,13 @@ project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$project_dir"
 
 printf '\nInstalling system packages...\n'
+set -- xserver-xorg-core xserver-xorg-input-libinput xinit xauth \
+    x11-xserver-utils fonts-dejavu-core python3-tk python3-venv "$glib"
+if "$remote"; then
+    set -- "$@" tigervnc-standalone-server
+fi
 sudo apt-get update
-sudo apt-get install -y xserver-xorg-core xserver-xorg-input-libinput \
-    xinit xauth x11-xserver-utils fonts-dejavu-core python3-tk python3-venv "$glib"
+sudo apt-get install -y "$@"
 
 printf '\nInstalling Python packages...\n'
 if [ ! -x .venv/bin/python ]; then

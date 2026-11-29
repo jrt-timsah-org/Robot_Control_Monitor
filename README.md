@@ -10,8 +10,12 @@
 
 - **UIスレッドの負荷を削減**  
   カメラ読込とYOLO推論をバックグラウンド化。UIは「最新フレームの表示・枠描画・ボタン処理」だけを担当します。
+- **Piの発熱対策（電力モード＋温度制御）**  
+  推論回数・描画fps・CPUスレッド数を `PERF` / `BAL` / `ECO` でまとめて制限します。Piの既定は `BAL` です。75℃を超えると自動で1段階ずつ省電力側に下げ、68℃まで冷えると戻します。詳しくは「[発熱対策と電力モード](#発熱対策と電力モード)」。
+- **PyTorchを使わない軽量推論**  
+  同梱の `best_ncnn_model/` を `detector.py` が `ncnn` だけで動かします。Pi 4 では1回の推論のCPU消費が約1/3になります。
 - **Pi向けプリセット**  
-  `--profile pi` で `640×480 / AI 320px / 2フレームに1回推論 / 全画面 / 手ブレ補正OFF`。
+  `--profile pi` で `640×480 / AI 320px / 電力モード BAL / 全画面 / 手ブレ補正OFF`。
 - **画面サイズに追従するUI**  
   1440×900固定をやめ、上部ステータスバー＋下部操作バー＋右側設定オーバーレイに再構成。800×480でも操作できます。
 - **表示パイプラインの軽量化**  
@@ -21,7 +25,7 @@
 - **モデル読込の非同期化**  
   起動直後にカメラ画面が出ます。モデル読込中・失敗時もUIは落ちません。
 - **NCNN / ONNX の自動選択**  
-  `best_ncnn_model/` → `best.onnx` → `best.pt` の順で自動使用。PiではNCNNを推奨。
+  `best_ncnn_model/`（同梱）→ `best.onnx` → `best.pt` の順で自動使用。`ncnn` がない環境では `best.pt` に戻ります。
 - **設定の永続化**  
   信頼度・AI解像度・クラス・距離校正値などを `monitor_settings.json` に自動保存。
 - **現場向けの堅牢化**  
@@ -46,9 +50,91 @@ Pi 4 / Pi 5 と **Raspberry Pi OS Lite 64-bit（Bookworm / Trixie）** を想定
 
 `setup-pi.sh` は Xorg、Tk、Python 仮想環境、CPU 版の PyTorch を含むアプリの依存パッケージをまとめてインストールします。一般ユーザーで実行すると、システムパッケージのインストール時だけ `sudo` を使います。途中で止まった場合は同じコマンドを再実行できます。
 
-起動スクリプトが専用の Xorg セッションを立ち上げ、モニターを枠なしの全画面で表示します。デスクトップ環境は不要です。セッション中は画面のブランクと省電力による消灯を無効にします。**Ctrl+Q** または **SETTINGS → QUIT** で終了すると、元のテキストコンソールに戻ります。SSH からはセットアップまで実行できます。
+起動スクリプトが専用の Xorg セッションを立ち上げ、モニターを枠なしの全画面で表示します。デスクトップ環境は不要です。セッション中は画面のブランクと省電力による消灯を無効にします。**Ctrl+Q** または **SETTINGS → QUIT** で終了すると、元のテキストコンソールに戻ります。
 
-同梱の `best.pt` で起動できます。変換済みの NCNN / ONNX が自動選択された場合、セットアップ時にその実行環境も入ります。推論が重い場合は、下の「Pi向けモデル変換」の手順で NCNN 版に切り替えられます。
+同梱の NCNN 版モデル（`models/robot_panel/best_ncnn_model/`）を `ncnn` で動かします。`setup-pi.sh` と接続ランチャーの準備処理が `ncnn` もインストールします。
+
+### オフラインでセットアップ
+
+Pi 向けの `.deb` を `offline/debs/` に、対応する Python の wheel を `offline/wheels/` に置いた状態で `./setup-offline.sh` を実行します。手元のファイルを直接インストールするので、セットアップは SSH からでも実行できます。
+
+### SSHから仮想画面に接続
+
+操作PCのプロジェクトフォルダで接続ランチャーを実行すると、メニューが開きます。
+
+```bash
+./connect-pi-remote.sh          # Linux / Mac
+```
+
+```powershell
+.\connect-pi-remote.ps1         # Windows PowerShell
+```
+
+初回だけ、接続先の `user@hostname`（例: `admin@extimsah.local`）、SSHポート、Piのパスワードを聞きます。パスワードでログインしたときに、このPC専用のSSH鍵をPiの `~/.ssh/authorized_keys` に登録します。次回からはパスワードなしで自動接続します。パスワード自体は保存しません。Linux で Avahi が使える場合は、同じネットワークでSSHを広告している機器を番号で選べます。
+
+```text
+  Robot Control Monitor  リモート操作
+  ────────────────────────────────────────────────
+  接続先    admin@extimsah.local
+  ログイン  ✓ 自動（SSH鍵）
+  Piの画面  ● 稼働中  PID 46452
+  画面転送  127.0.0.1:5901 (このメニューを開いている間)
+  ────────────────────────────────────────────────
+   ▸ 1  画面を開く（VNCビューア）
+     2  Pi側を再起動
+     3  Pi側を停止
+     4  状態を更新
+     5  Piのログを見る
+     6  Piでのダウンロード: 許可 → 禁止にする
+     7  接続先を変更
+     q  終了
+```
+
+**↑↓** で選んで **Enter**、または数字キーで直接実行します。**q** でメニューを閉じます。
+
+- **起動して画面を開く**: 必要なファイルをPiに転送し、依存を確認して、仮想画面をバックグラウンドで起動します。その後、SSH転送を張ってVNCビューアを開きます。初回はPi側で `sudo` のパスワードを聞かれる場合があります。
+- **Piでのダウンロード**: 禁止にすると、Pi側では `offline/debs/` と `offline/wheels/` だけを使って準備します。
+- Linux では Remmina または TigerVNC Viewer、Mac では TigerVNC Viewer（なければ標準の画面共有）を、映像向けの Tight + JPEG 設定で開きます。Windows では TigerVNC / RealVNC / TightVNC のビューアを探して開きます。見つからない場合は、アドレスをクリップボードにコピーします。VNCビューアに `127.0.0.1::5901` を入力して接続してください。
+
+設定はLinux / Macでは `~/.config/robot-control-monitor/`、Windowsでは `%APPDATA%\robot-control-monitor\` に保存します。接続先はメニューの **接続先を変更** から変更できます。
+
+#### 映像がカクつく・遅れる場合（VNCの画質設定）
+
+VNCビューアの転送方式によって、カメラ映像の滑らかさが大きく変わります。Pi 4 から Wi-Fi 経由で実測した値です。
+
+| 転送方式 | ビューアに届くfps | 遅延（中央値） |
+| --- | --- | --- |
+| Hextile（Remmina の既定「Best」） | 4.2fps | 233ms |
+| Tight + JPEG（品質7） | 19.9fps（アプリの描画上限） | 51ms |
+
+Hextile は映像を1フレーム約0.75MBのほぼ無圧縮で送るため、Wi-Fi が詰まります。接続ランチャーは、ビューアに Tight + JPEG を指定して開きます。Remmina は品質「Good」のプロファイルを生成し、TigerVNC Viewer は `-PreferredEncoding=Tight -QualityLevel=7` を付けて開きます。Windows の TightVNC Viewer にも同様の指定をします。ビューアを自分で開く場合は、Remmina なら品質を「Good」か「Medium」に、TigerVNC なら自動選択を切って Tight と JPEG を選んでください。Mac の標準の画面共有は転送方式を選べないため、TigerVNC Viewer を推奨します。インストールされていれば、ランチャーが自動で使います。
+
+#### 切断と停止
+
+メニューを閉じても止まるのはSSH転送だけです。**Piの仮想画面とモニターはバックグラウンドで動き続けます。** 次にランチャーを開くと、動いている画面にそのまま接続できます。Pi側を止めるには、メニューの **Pi側を停止** を選びます。
+
+Pi に直接ログインしている場合は、Pi側でも同じようなメニューを使えます。
+
+```bash
+cd ~/Robot_Control_Monitor
+./launch-pi-remote.sh           # 起動・再起動・停止・ログ表示のメニュー
+```
+
+Pi本体の画面（tty1 など）から開いた場合は、メニューに **この画面（HDMI）に全画面表示** も表示されます。
+
+メニューを使わない場合は、次のコマンドでも操作できます。
+
+| 操作 | Linux / Mac | Windows PowerShell | Pi の端末 |
+| --- | --- | --- | --- |
+| 起動・接続 | `./connect-pi-remote.sh --connect` | `.\connect-pi-remote.ps1 -Connect` | `./launch-pi-remote.sh --start` |
+| 状態確認 | `./connect-pi-remote.sh --status` | `.\connect-pi-remote.ps1 -Status` | `./launch-pi-remote.sh --status` |
+| ログ | `./connect-pi-remote.sh --logs` | `.\connect-pi-remote.ps1 -Logs` | `./launch-pi-remote.sh --logs` |
+| 停止 | `./connect-pi-remote.sh --stop` | `.\connect-pi-remote.ps1 -Stop` | `./launch-pi-remote.sh --stop` |
+| 接続先の再設定 | `./connect-pi-remote.sh --configure` | `.\connect-pi-remote.ps1 -Configure` | |
+
+`--connect` / `-Connect` は **Ctrl+C** を押すまで転送を続けます。そのほか、`--offline`（`-Offline`）で Pi でのダウンロードを禁止し、`--no-viewer`（`-NoViewer`）でビューアを自動で開かないようにできます。Pi のVNC画面からは **SETTINGS → QUIT** または **Ctrl+Q** でも停止できます。
+
+Windows では OpenSSH Client が必要です。`ssh` が見つからない場合は Windows のオプション機能から追加してください。[MicrosoftのOpenSSHセットアップ手順](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse)
 
 ## 起動（Mac / 開発PC）
 
@@ -97,14 +183,15 @@ brew install python-tk@3.14
 
 | 表示 | 内容 |
 |---|---|
-| `● LIVE` / `● LINK` / `● OFFLINE` | カメラ接続状態 |
+| `● LIVE` / `● LINK` / `● OFFLINE` / `● STANDBY` | カメラ接続状態。`STANDBY` は見ている人がいないため停止中 |
 | `FPS` | 画面描画FPS |
 | `AI 38ms` | YOLO推論時間（`AI LOAD` / `AI ERR` も表示） |
 | `TGT 2` | 現在のターゲット数 |
 | `SEL 01` | 選択中ID |
 | `DIST 1.23m` | 選択中パネルまでの推定距離 |
 | `PAD ●` | コントローラー接続 |
-| `48°C` | PiのCPU温度（取得できる場合） |
+| `PWR BAL` | 電力モード。クリックまたは `P` で切替。温度で下げたときは `▼HOT` を赤で表示 |
+| `48°C` | PiのCPU温度（取得できる場合）。75℃以上で黄、80℃以上で赤 |
 
 ### 下部操作バー
 
@@ -113,7 +200,7 @@ brew install python-tk@3.14
 | `DETECT` | YOLO検出ON/OFF |
 | `STAB` | 電子手ブレ補正ON/OFF |
 | `GUIDE` | 中央ガイド枠の表示＋ガイド内フィルタON/OFF |
-| `AI 320` | 推論解像度を `256 → 320 → 480 → 640 → 960` で切替 |
+| `AI 320` | 推論解像度を `256 → 320 → 480 → 640 → 960` で切替（NCNN版は変換時のサイズで固定） |
 | `SETTINGS` | 右側の設定オーバーレイを開閉 |
 | `RESUME` | `STOP` 後にカメラを再開（STOP中のみ表示） |
 | `STOP` | カメラを解放して緊急停止（`ESC` と同じ） |
@@ -128,7 +215,7 @@ brew install python-tk@3.14
 - `CONFIDENCE` : YOLO検出しきい値（10〜95%）
 - `MAX ASPECT` : 縦横比フィルタ（1.1〜3.0）
 - `AI RESOLUTION` : 256 / 320 / 480 / 640 / 960
-- `AI RATE` : 毎フレーム / 1/2 / 1/3
+- `POWER` : `PERF` / `BAL` / `ECO`。下に推論回数・描画fps・スレッド数を表示
 - `CLASS FILTER` : 複数クラスモデルのときだけ表示
 - `DISTANCE CALIBRATION` : パネル実寸・既知距離・校正
 - `SYSTEM` : 使用モデル、エラー、プロファイル
@@ -141,6 +228,7 @@ brew install python-tk@3.14
 | `G` | ガイドON/OFF |
 | `S` | 手ブレ補正ON/OFF |
 | `F` | AI解像度を切替 |
+| `P` | 電力モードを切替 |
 | `←` / `→` | ターゲット選択 |
 | `Enter` | 選択ターゲットに `[HIT!]` |
 | `C` | 選択ターゲットで距離校正 |
@@ -209,7 +297,11 @@ ROBOT_PANEL_MODEL=/path/to/best.pt .venv/bin/python app.py
 .venv/bin/python export_pi_model.py --format both --imgsz 320
 ```
 
-`models/robot_panel/best_ncnn_model/` ができると、`app.py` が自動で優先します。開発PCで変換した場合は、モデルのディレクトリごとPiにコピーし、Piの仮想環境にも `ncnn` をインストールしてください。ONNXで推論する場合は `onnxruntime` をインストールします。
+320px の NCNN 版（fp32）は同梱済みです。`best.pt` と同じ入力に対する出力の差は最大0.002pxで、検出結果は一致しました。`best.pt` を差し替えたときは再変換が必要です。変換には `pnnx` が必要です（`.venv/bin/python -m pip install pnnx`）。
+
+NCNN 版は変換時の入力サイズで固定されます。別のサイズで使う場合は `--imgsz` を変えて変換し直してください。256px にすると推論のCPU消費は約2/3になります。ただし、`best.pt` は512pxで学習しているため、小さくすると遠くのパネルを見逃しやすくなります。検出を確認してから切り替えてください。fp16（`half=True`）にすると枠が数px動き、Pi 4 では速くならないため、fp32 を使います。
+
+接続ランチャーは、Piの `app.py` やモデルが手元と違えば自動で送ります。ONNXで推論する場合は `onnxruntime` をインストールします。
 
 ---
 
@@ -217,26 +309,41 @@ ROBOT_PANEL_MODEL=/path/to/best.pt .venv/bin/python app.py
 
 USB カメラを想定しています。CSI カメラを使う場合は、Pi 側でカメラを認識できていても OpenCV の `VideoCapture` から直接使えない場合があります。
 
-まず `AI 320` / `1/2` を試してください。FPSが足りなければ `256` / `1/3`、`STAB OFF` に調整できます。
+### 発熱対策と電力モード
 
-### 目安
+Piの発熱は、ほぼ「1秒あたりの推論回数 × 1回の推論コスト」で決まります。そのため、推論回数・描画fps・CPUスレッド数を電力モードでまとめて制限します。
 
-| 設定 | Pi 4 の目安 |
-|---|---|
-| AI 256 / 1/3 / STAB OFF | 最も軽い |
-| AI 320 / 1/2 / STAB OFF | 推奨バランス |
-| AI 480 / 1/1 / STAB ON | 高負荷 |
+| モード | AI推論 | 描画 | 推論スレッド | 用途 |
+| --- | --- | --- | --- | --- |
+| `PERF` | 上限なし | 30fps | 2 | 冷却が十分なとき |
+| `BAL` | 5回/秒 | 20fps | 1 | Piの既定 |
+| `ECO` | 2回/秒 | 12fps | 1 | 高温時 |
 
-実際のFPSはカメラ、モデル、冷却、電源に依存します。上部バーの `FPS` と `AI xxms` を見ながら調整してください。
+描画1フレームのCPU時間は約20msで、推論1回（約190ms）よりずっと軽い処理です。そのため、映像は滑らかに保ち、推論の回数で負荷を抑えます。
 
----
+- **温度で自動調整**: 75℃以上が続くと10秒ごとに1段階ずつ `ECO` 側へ下げます。68℃以下に戻ると、20秒ごとに選んだモードへ戻します。80℃以上ではAIを1回/秒に抑えます。上部の `PWR` 表示が赤の `▼HOT` になります。
+- **見ている人がいないときは止める**: SSHの仮想画面（`launch-pi-remote.sh`）では、VNCビューアが5秒間1台もつながっていないと、カメラ・AI・描画を止めて `STANDBY` にします。ビューアがつながると自動で再開します。
+- **必要な分だけデコード**: カメラは受信を続けますが、JPEGの展開は描画するフレームだけに絞ります。展開したフレームは、5ms以内に描画します。
+- **暗くてもfpsを落とさない**: UVCカメラが暗い場所で自動的にfpsを下げる設定（`exposure_dynamic_framerate`）を、起動時に切ります。C270 は暗い室内で15fpsまで落ちていましたが、20fpsになりました。明るい会場では30fpsです。映像は少し暗くなります。
+- **AIは最新フレームだけ**: 推論が終わってから次のフレームを渡します。古いフレームを溜めて連続推論することはありません。
+
+#### Pi 4 での実測（USBカメラ 640×480、ファンなし）
+
+| 状態 | モニターのCPU使用量 | 温度 |
+| --- | --- | --- |
+| 旧版（PyTorch、連続推論） | 2.72コア | 3分半で66.7℃ → 77.4℃（上昇中） |
+| 新版 `BAL`（NCNN、描画12fps時）、ビューア接続中 | 0.89コア | 70〜72℃付近。75℃を超えると `ECO` に下がって約70℃へ |
+| 新版 `BAL`（描画20fps、現在の設定）、JPEGビューア接続中 | 1.36コア | 67℃ → 69〜70℃ |
+| 新版、ビューア未接続（`STANDBY`） | 0.01コア | 65℃ → 58℃（低下中） |
+
+推論1回あたりのCPU時間は、旧版の約637msから約190ms（NCNN、1スレッド、320px）になりました。VNCサーバーのCPU使用量は、JPEGで受け取るビューアなら約0.25コア、無圧縮系なら約0.45コアです。温度は室温と冷却によって変わります。ヒートシンクやファンを付けると、`PERF` でも温度で下がりにくくなります。
 
 ## 設定ファイル
 
 `monitor_settings.json` に以下を保存します（プロジェクト直下、`.gitignore` 済み）。
 
 - 信頼度 / 最大縦横比
-- AI解像度 / 推論頻度
+- AI解像度 / 電力モード
 - ガイド表示 / 手ブレ補正
 - クラスフィルタ
 - パネル実寸 / 既知距離 / 焦点距離
@@ -273,8 +380,8 @@ USB カメラを想定しています。CSI カメラを使う場合は、Pi 側
 
 ### FPSが低い
 
-1. `AI` を `256` または `320` に下げる。
-2. `SETTINGS` → `AI RATE` を `1/2` または `1/3` に。
+1. `PWR` 表示が `▼HOT` なら、温度で自動的に下げています。冷却を見直してください。
+2. 冷却に余裕があれば `P` で `PERF` に切り替える。
 3. `STAB` をOFF。
 4. カメラ解像度を下げる（Piプロファイルは640×480）。
 5. 電源・冷却を確認（Pi 4は熱でクロックが落ちます）。
@@ -289,7 +396,7 @@ USB カメラを想定しています。CSI カメラを使う場合は、Pi 側
 | 右側に常時パネル | 設定は右オーバーレイ、`STOP` は常時表示 |
 | クラス別ボタン | 1クラスモデルでは非表示、複数クラス時はコンボ |
 | `LONG RANGE` ボタン | `AI` 解像度ボタン（256〜960） |
-| 毎フレーム960px推論 | Piは320px・2フレームに1回 |
+| 毎フレーム960px推論 | PiはNCNN 320px・電力モードで回数を制限 |
 | UIスレッドでカメラ読込 | カメラ専用スレッド |
 | 手ブレ補正は常時ON | desktop ON / Pi OFF（切替可） |
 | 設定は起動ごとに初期化 | `monitor_settings.json` に保存 |
@@ -303,9 +410,16 @@ USB カメラを想定しています。CSI カメラを使う場合は、Pi 側
 ```text
 app.py                     # メインアプリ
 launch-pi.sh               # Pi OS Liteのローカルコンソールから全画面起動
+launch-pi-remote.sh        # Pi側の仮想画面の起動・停止（メニュー付き）
+connect-pi-remote.sh       # 操作PCからPiを準備し、仮想画面に接続
+connect-pi-remote.ps1      # Windows PowerShell用の接続ランチャー
+prepare-pi-remote.sh       # Pi側の仮想画面の依存を確認・導入
+tui.sh                     # 接続ランチャーとPi側メニュー共通の端末UI
 setup-pi.sh                # Pi OS Liteの初回セットアップ
+setup-offline.sh           # .deb と wheel を使ったオフラインセットアップ
 controller_diagnostics.py  # コントローラー確認用
 export_pi_model.py         # NCNN / ONNX 変換
+detector.py                # PyTorchなしでNCNNモデルを動かす軽量検出器
 merge_damage_panel_coco.py # 学習データ統合ユーティリティ
 models/robot_panel/        # 学習済みモデル
 requirements.txt           # Mac / 開発PC向け
