@@ -1,0 +1,8 @@
+{
+  "name": "robot_panel",
+  "version": "damage-panel-unified-single-class",
+  "format": "ultralytics-pt",
+  "source": "user-supplied /Users/takaaki.h/Downloads/best.pt (2026-10-21)",
+  "sha256": "4822f4da9176ecc8a1ac5445ff8855ff065973d9fcb32c58d13efe6926d63341",
+  "classes": ["Damage-Panel"]
+}

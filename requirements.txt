@@ -1,0 +1,10 @@
+# Desktop / development (macOS) dependencies.
+# For Raspberry Pi, see requirements-pi.txt and the apt packages described there.
+#
+# Ultralytics needs the GUI-enabled OpenCV distribution. 4.14 is the latest
+# 4.x release used by this project.
+opencv-python==4.14.0.94
+Pillow>=10.0
+# pygame-ce provides a prebuilt macOS wheel for Python 3.14 and imports as pygame.
+pygame-ce==2.5.8
+ultralytics>=8.3
