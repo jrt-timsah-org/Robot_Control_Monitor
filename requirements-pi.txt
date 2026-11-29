@@ -1,22 +1,8 @@
-# Raspberry Pi OS Bookworm (64-bit) is the recommended base.
-#
-# Install the GUI / camera stack from apt first so pip does not build OpenCV:
-#   sudo apt update
-#   sudo apt install -y python3-tk python3-opencv python3-pygame python3-pil python3-numpy
-#
-# Then install Ultralytics (model loading + NCNN/ONNX runtime):
-#   python3 -m pip install -r requirements-pi.txt
-#
-# If pip tries to replace the system OpenCV with an incompatible wheel, use:
-#   python3 -m pip install ultralytics --no-deps
-#   python3 -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-#   python3 -m pip install -r requirements-pi.txt --no-deps
-#
-ultralytics>=8.3
+# Raspberry Pi OS Lite (64-bit). Use setup-pi.sh to install in .venv.
+opencv-python>=4.6,<5
+Pillow>=10.0
+pygame-ce>=2.5,<3
+ultralytics>=8.3,<9
 
-# Optional: export/run the NCNN model (recommended on Pi 4/5).
-ncnn>=1.0.20240410
-
-# Optional: ONNX export/runtime.
-onnx>=1.16
-onnxslim>=0.1.31
+# setup-pi.sh adds ncnn or onnxruntime if the corresponding model is selected.
+# To export models, see README.md for the extra packages.

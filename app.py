@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import queue
@@ -30,7 +31,6 @@ import tkinter as tk
 # SDL is only used to read USB game controllers; Tk remains the visible UI.
 # These variables must be set before pygame is imported.
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
-os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 if sys.platform == "darwin":
     # Prefer SDL's direct HID path for a wired Switch Pro Controller on macOS.
@@ -151,15 +151,16 @@ def load_settings() -> dict:
 
 def as_float(value: object, default: float) -> float:
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        result = float(value)
+        return result if math.isfinite(result) else default
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def as_int(value: object, default: int) -> int:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -318,10 +319,10 @@ class CameraWorker(threading.Thread):
         self.lock = threading.Lock()
         self.frame: np.ndarray | None = None
         self.seq = 0
+        self.stream = 0
         self.connected = False
         self.message = "CONNECTING"
         self.stopped = threading.Event()
-        self.reopen = threading.Event()
         self.failures = 0
 
     @staticmethod
@@ -333,6 +334,7 @@ class CameraWorker(threading.Thread):
         return cv2.CAP_ANY
 
     def _open(self) -> cv2.VideoCapture | None:
+        capture = None
         try:
             capture = cv2.VideoCapture(self.index, self._backend())
             if not capture.isOpened():
@@ -350,54 +352,59 @@ class CameraWorker(threading.Thread):
             capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             return capture
         except cv2.error:
+            if capture is not None:
+                capture.release()
             return None
 
-    def latest(self) -> tuple[int, np.ndarray | None]:
+    def latest(self) -> tuple[int, bool, str, int, np.ndarray | None]:
         with self.lock:
-            return self.seq, self.frame
+            return self.stream, self.connected, self.message, self.seq, self.frame
 
-    def request_reopen(self) -> None:
-        self.reopen.set()
+    def _offline(self, message: str) -> None:
+        with self.lock:
+            if self.connected:
+                self.stream += 1
+            self.connected = False
+            self.message = message
+            self.frame = None
 
     def run(self) -> None:
         capture: cv2.VideoCapture | None = None
         while not self.stopped.is_set():
-            if capture is None or self.reopen.is_set():
-                self.reopen.clear()
-                if capture is not None:
-                    capture.release()
+            if capture is None:
                 capture = self._open()
                 if capture is None:
-                    self.connected = False
-                    self.message = "CAMERA OFFLINE"
+                    self._offline("CAMERA OFFLINE")
                     self.stopped.wait(0.7)
                     continue
-                self.connected = False
-                self.message = "CONNECTING"
+                self._offline("CONNECTING")
                 self.failures = 0
 
-            ok, frame = capture.read()
+            try:
+                ok, frame = capture.read()
+            except cv2.error:
+                ok, frame = False, None
             if not ok or frame is None:
                 self.failures += 1
                 if self.failures >= 12:
-                    self.connected = False
-                    self.message = "SIGNAL LOST"
+                    self._offline("SIGNAL LOST")
                     capture.release()
                     capture = None
+                    self.stopped.wait(0.4)
                 else:
                     self.stopped.wait(0.04)
                 continue
 
             self.failures = 0
-            self.connected = True
-            self.message = "LIVE"
             with self.lock:
+                self.connected = True
+                self.message = "LIVE"
                 self.frame = frame
                 self.seq += 1
 
         if capture is not None:
             capture.release()
-        self.connected = False
+        self._offline("STOPPED")
 
 
 class InferenceWorker(threading.Thread):
@@ -415,20 +422,19 @@ class InferenceWorker(threading.Thread):
         self.latency_ms = 0.0
         self.is_torch = model_path.suffix == ".pt"
 
-    def submit(self, frame: np.ndarray, confidence: float, imgsz: int) -> None:
-        try:
-            self.requests.put_nowait((frame, confidence, imgsz))
-        except queue.Full:
-            pass
+    def submit(self, generation: int, frame: np.ndarray, confidence: float, imgsz: int) -> None:
+        # The UI is the only producer. Skip copying frames we cannot queue.
+        if not self.requests.full():
+            self.requests.put_nowait((generation, frame.copy(), confidence, imgsz))
 
-    def _publish(self, detections: list[tuple[int, int, int, int, str, float]]) -> None:
+    def _publish(self, generation: int, detections: list[tuple[int, int, int, int, str, float]]) -> None:
         while True:
             try:
                 self.results.get_nowait()
             except queue.Empty:
                 break
         try:
-            self.results.put_nowait(detections)
+            self.results.put_nowait((generation, detections))
         except queue.Full:
             pass
 
@@ -463,7 +469,7 @@ class InferenceWorker(threading.Thread):
 
         while not self.stopped.is_set():
             try:
-                frame, confidence, imgsz = self.requests.get(timeout=0.1)
+                generation, frame, confidence, imgsz = self.requests.get(timeout=0.1)
             except queue.Empty:
                 continue
             started = time.perf_counter()
@@ -483,23 +489,24 @@ class InferenceWorker(threading.Thread):
                     for box in result.boxes:
                         x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
                         class_id = int(box.cls[0].item())
-                        class_name = str(names[class_id]) if isinstance(names, dict) else str(names[class_id])
+                        class_name = str(names[class_id])
                         detections.append(
                             (x1, y1, x2 - x1, y2 - y1, class_name, float(box.conf[0].item()))
                         )
                 self.latency_ms = (time.perf_counter() - started) * 1000
                 self.error = ""
-                self._publish(detections)
+                self._publish(generation, detections)
             except Exception as error:
                 # Keep the worker alive; a single bad frame should not stop the AI.
                 self.error = str(error)
 
 
 class RobotControlMonitor(tk.Tk):
-    def __init__(self, profile: Profile, fullscreen: bool) -> None:
+    def __init__(self, profile: Profile, fullscreen: bool, *, kiosk: bool = False) -> None:
         super().__init__()
         self.profile = profile
         self.fullscreen = fullscreen
+        self.kiosk = kiosk
         self.title("ROBOCON // PANEL MONITOR")
         self.configure(bg=BG)
         self.minsize(640, 400)
@@ -530,13 +537,15 @@ class RobotControlMonitor(tk.Tk):
         self.selected_index = 0
         self.hit_track: DetectionTrack | None = None
         self.hit_until = 0.0
-        self.latest_detections: list[tuple[int, int, int, int, str, float]] = []
         self.max_missing_frames = 3
         self.max_aspect_jump = 0.35
         self.stabilizer = Stabilizer()
 
         self.camera: CameraWorker | None = None
+        self._retiring_camera: CameraWorker | None = None
         self.last_seq = 0
+        self._camera_stream = 0
+        self._inference_generation = 0
         self._cam_state: tuple[bool, str] | None = None
         self._model_state = ""
         self._photo: ImageTk.PhotoImage | None = None
@@ -574,7 +583,6 @@ class RobotControlMonitor(tk.Tk):
         self.inference.start()
         self._setup_controller()
         self.after(50, self._poll_controller)
-        self.after(120, lambda: self.start_camera(self.camera_index))
         self.after(80, self._tick)
         self.after(250, self._update_clock)
 
@@ -756,6 +764,9 @@ class RobotControlMonitor(tk.Tk):
         self._label(header, "SETTINGS", color=CYAN, size=self.fs_base, weight="bold").pack(side="left")
         self._button(header, "X", self.toggle_settings, bg=PANEL_ALT, size=self.fs_small,
                      padx=10, pady=3).pack(side="right")
+        if self.kiosk:
+            self._button(header, "QUIT", self._close, size=self.fs_small,
+                         padx=10, pady=3).pack(side="right", padx=6)
 
         canvas = tk.Canvas(panel, bg=PANEL, highlightthickness=0, bd=0)
         scroll = ttk.Scrollbar(panel, orient="vertical", command=canvas.yview)
@@ -933,12 +944,19 @@ class RobotControlMonitor(tk.Tk):
         self.bind("<Key-f>", lambda _event: self._key(self.cycle_inference_size))
         self.bind("<Key-c>", lambda _event: self._key(self.calibrate_selected_target))
         self.bind("<Key-r>", lambda _event: self._key(self.resume_camera))
-        self.bind("<F11>", lambda _event: self.toggle_fullscreen())
-        self.bind("<Configure>", self._on_root_configure)
+        if self.kiosk:
+            self.bind("<Control-q>", lambda _event: self._close())
+        else:
+            self.bind("<F11>", lambda _event: self.toggle_fullscreen())
         self.stage.bind(
             "<Configure>",
             lambda _event: self._place_settings() if self._settings_visible else None,
         )
+        self.video.bind("<Configure>", self._on_video_configure)
+
+    def _on_video_configure(self, event: tk.Event) -> None:
+        if self._video_message_id is not None:
+            self.video.coords(self._video_message_id, event.width // 2, event.height // 2)
 
     def _key(self, action: object) -> None:
         # Do not steal keys while the operator is typing in an entry.
@@ -949,6 +967,11 @@ class RobotControlMonitor(tk.Tk):
     def _apply_window_mode(self) -> None:
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
+        if self.kiosk:
+            self.overrideredirect(True)
+            self.geometry(f"{screen_w}x{screen_h}+0+0")
+            self.bind("<Map>", self._focus_kiosk)
+            return
         width = min(self.profile.window[0], screen_w)
         height = min(self.profile.window[1], screen_h)
         x = max(0, (screen_w - width) // 2)
@@ -958,9 +981,13 @@ class RobotControlMonitor(tk.Tk):
             self.attributes("-fullscreen", True)
 
     def toggle_fullscreen(self) -> None:
-        self.fullscreen = not bool(self.attributes("-fullscreen"))
+        self.fullscreen = not self.fullscreen
         self.attributes("-fullscreen", self.fullscreen)
         self._place_settings()
+
+    def _focus_kiosk(self, event: tk.Event) -> None:
+        if event.widget is self:
+            self.focus_force()
 
     # ----------------------------------------------------------------- camera
     def start_camera(self, index: int) -> None:
@@ -968,44 +995,58 @@ class RobotControlMonitor(tk.Tk):
         self.camera_index = max(0, index)
         self.camera_choice.set(str(self.camera_index))
         self.last_seq = 0
+        self._camera_stream = 0
         self._cam_state = None
         self.stabilizer.reset()
-        self.camera = CameraWorker(self.camera_index, self.profile)
-        self.camera.start()
+        self.conn_label.configure(text="● LINK", fg=AMBER)
+        self._set_video_message("CAMERA CONNECTING…")
 
     def _stop_camera(self) -> None:
         if self.camera is not None:
             self.camera.stopped.set()
-            if self.camera.is_alive():
-                self.camera.join(timeout=0.6)
+            self._retiring_camera = self.camera
             self.camera = None
+        self._reset_detections()
+        self._fps = 0.0
+        self._render_count = 0
+        self._fps_started = time.perf_counter()
+
+    def _reset_detections(self) -> None:
         self.tracks.clear()
         self.visible_tracks.clear()
         self.selected_track = None
         self.hit_track = None
-        self.latest_detections = []
-        self._drain_results()
+        self._inference_generation += 1
+        for pending in (self.inference.requests, self.inference.results):
+            try:
+                pending.get_nowait()
+            except queue.Empty:
+                pass
 
     def change_camera(self) -> None:
+        if self.estopped:
+            self.camera_choice.set(str(self.camera_index))
+            return
         try:
             index = int(self.camera_choice.get())
         except ValueError:
             index = 0
-        self.estopped = False
-        self.resume_btn.grid_remove()
         self.start_camera(index)
         self._schedule_save()
 
     def reconnect_camera(self) -> None:
-        if self.camera is not None:
-            self.camera.request_reopen()
-        else:
+        if not self.estopped:
             self.start_camera(self.camera_index)
 
-    def _sync_camera(self) -> None:
-        if self.camera is None:
-            return
-        state = (self.camera.connected, self.camera.message)
+    def _sync_camera(self, stream: int, connected: bool, message: str) -> None:
+        if stream != self._camera_stream:
+            self._camera_stream = stream
+            self._reset_detections()
+            self.stabilizer.reset()
+            self._fps = 0.0
+            self._render_count = 0
+            self._fps_started = time.perf_counter()
+        state = (connected, message)
         if state == self._cam_state:
             return
         self._cam_state = state
@@ -1019,12 +1060,6 @@ class RobotControlMonitor(tk.Tk):
                 message, message
             )
             self.conn_label.configure(text=f"● {short}", fg=color)
-            # Do not leave stale target boxes on screen while the camera is gone.
-            self.tracks.clear()
-            self.visible_tracks.clear()
-            self.selected_track = None
-            self.hit_track = None
-            self._drain_results()
             if not self.estopped:
                 self._set_video_message(
                     "CAMERA OFFLINE\nCheck USB and press RECONNECT in SETTINGS."
@@ -1061,10 +1096,14 @@ class RobotControlMonitor(tk.Tk):
             return
         started = time.perf_counter()
         if not self.estopped:
-            self._sync_camera()
             self._sync_model()
+            if self.camera is None and (self._retiring_camera is None or not self._retiring_camera.is_alive()):
+                self._retiring_camera = None
+                self.camera = CameraWorker(self.camera_index, self.profile)
+                self.camera.start()
             if self.camera is not None:
-                seq, frame = self.camera.latest()
+                stream, connected, message, seq, frame = self.camera.latest()
+                self._sync_camera(stream, connected, message)
                 if frame is not None and seq != self.last_seq:
                     self.last_seq = seq
                     if self.stabilize_enabled:
@@ -1085,8 +1124,7 @@ class RobotControlMonitor(tk.Tk):
         self._infer_counter += 1
         if self._infer_counter % self.infer_every:
             return
-        # One copy per submitted frame; inference is throttled and never queues up.
-        self.inference.submit(frame.copy(), float(self.confidence.get()), self.inference_size)
+        self.inference.submit(self._inference_generation, frame, float(self.confidence.get()), self.inference_size)
 
     def _sync_model(self) -> None:
         state = self.inference.state
@@ -1120,8 +1158,12 @@ class RobotControlMonitor(tk.Tk):
         if self.inference.state == "ready":
             if self.inference.error:
                 self.ai_label.configure(text="AI ERR", fg=RED)
+                message = f"INFERENCE ERROR\n{self.inference.error[:180]}"
             else:
                 self.ai_label.configure(text=f"AI {self.inference.latency_ms:.0f}ms", fg=MUTED)
+                message = ""
+            if self.model_error_label.cget("text") != message:
+                self.model_error_label.configure(text=message)
         count = len(self.visible_tracks)
         self.target_label.configure(text=f"TGT {count}", fg=GREEN if count else MUTED)
         if self.selected_track is not None:
@@ -1134,9 +1176,6 @@ class RobotControlMonitor(tk.Tk):
         else:
             self.select_label.configure(text="SEL --", fg=MUTED)
             self.distance_label.configure(text="DIST --", fg=MUTED)
-        temperature = cpu_temperature()
-        if temperature is not None:
-            self.temp_label.configure(text=f"{temperature:.0f}°C", fg=AMBER if temperature >= 75 else MUTED)
 
     def _update_clock(self) -> None:
         if self._closing:
@@ -1145,27 +1184,19 @@ class RobotControlMonitor(tk.Tk):
         if text != self._last_clock:
             self._last_clock = text
             self.clock_label.configure(text=text)
+        temperature = cpu_temperature()
+        if temperature is not None:
+            self.temp_label.configure(text=f"{temperature:.0f}°C", fg=AMBER if temperature >= 75 else MUTED)
         self.after(1000, self._update_clock)
 
     # -------------------------------------------------------------- inference
     def _consume_results(self) -> None:
-        newest = None
         try:
-            while True:
-                newest = self.inference.results.get_nowait()
+            generation, detections = self.inference.results.get_nowait()
         except queue.Empty:
-            pass
-        if newest is not None:
-            self.latest_detections = newest
-            self._update_tracks(newest)
-
-    def _drain_results(self) -> None:
-        try:
-            while True:
-                self.inference.results.get_nowait()
-        except queue.Empty:
-            pass
-        self.latest_detections = []
+            return
+        if generation == self._inference_generation:
+            self._update_tracks(detections)
 
     @staticmethod
     def _iou(first: tuple[int, int, int, int], second: tuple[int, int, int, int]) -> float:
@@ -1399,11 +1430,7 @@ class RobotControlMonitor(tk.Tk):
     def toggle_detection(self) -> None:
         self.detecting = not self.detecting
         if not self.detecting:
-            self.tracks.clear()
-            self.visible_tracks.clear()
-            self.selected_track = None
-            self.hit_track = None
-            self._drain_results()
+            self._reset_detections()
         self._paint_toggles()
 
     def toggle_guide(self) -> None:
@@ -1500,11 +1527,8 @@ class RobotControlMonitor(tk.Tk):
 
     # --------------------------------------------------------------- distance
     def _measurement_mm(self, value: tk.StringVar) -> float | None:
-        try:
-            result = float(value.get())
-            return result if result > 0 else None
-        except ValueError:
-            return None
+        result = as_float(value.get(), 0.0)
+        return result if result > 0 else None
 
     def calibrate_selected_target(self) -> None:
         if self.selected_track is None:
@@ -1548,10 +1572,6 @@ class RobotControlMonitor(tk.Tk):
             return
         self.estopped = True
         self._stop_camera()
-        self._drain_results()
-        self.visible_tracks.clear()
-        self.selected_track = None
-        self.hit_track = None
         self.conn_label.configure(text="● STOPPED", fg=RED)
         self._set_video_message("EMERGENCY STOP\nCamera feed paused — press RESUME")
         self.fps_label.configure(text="FPS --")
@@ -1560,7 +1580,7 @@ class RobotControlMonitor(tk.Tk):
         self.select_label.configure(text="SEL --", fg=MUTED)
         self.distance_label.configure(text="DIST --", fg=MUTED)
         self.resume_btn.grid()
-        self._flash_hint("EMERGENCY STOP — camera released", RED)
+        self._flash_hint("EMERGENCY STOP — camera paused", RED)
 
     def resume_camera(self) -> None:
         if not self.estopped:
@@ -1590,10 +1610,6 @@ class RobotControlMonitor(tk.Tk):
         self.settings_panel.place(relx=1.0, x=-8, y=8, anchor="ne", width=width, height=height)
         if not self._settings_visible:
             self.settings_panel.place_forget()
-
-    def _on_root_configure(self, event: tk.Event) -> None:
-        if event.widget is self and self._settings_visible:
-            self._place_settings()
 
     def _schedule_save(self) -> None:
         if self._save_job is not None:
@@ -1629,7 +1645,7 @@ class RobotControlMonitor(tk.Tk):
             self.controller_label.configure(text="PAD --", fg=RED)
             return
         try:
-            pygame.init()
+            pygame.display.init()  # SDL requires video initialization for its event queue.
             pygame.joystick.init()
             self._controller_ready = True
         except pygame.error:
@@ -1640,7 +1656,15 @@ class RobotControlMonitor(tk.Tk):
             return
         if self._controller_ready:
             try:
-                pygame.event.pump()
+                for event in pygame.event.get():
+                    if (
+                        event.type == pygame.JOYDEVICEREMOVED
+                        and self.joystick is not None
+                        and event.instance_id == self.joystick.get_instance_id()
+                    ):
+                        self.joystick.quit()
+                        self.joystick = None
+                        self.controller_scan_at = 0.0
                 now = time.monotonic()
                 if self.joystick is None or not self.joystick.get_init():
                     if now >= self.controller_scan_at:
@@ -1648,6 +1672,7 @@ class RobotControlMonitor(tk.Tk):
                         if pygame.joystick.get_count():
                             self.joystick = pygame.joystick.Joystick(0)
                             self.joystick.init()
+                            self.controller_state.update(left=False, right=False, hit=False)
                             self.controller_label.configure(text="PAD ●", fg=GREEN)
                         else:
                             self.controller_label.configure(text="PAD ?", fg=AMBER)
@@ -1685,10 +1710,14 @@ class RobotControlMonitor(tk.Tk):
 
     # ----------------------------------------------------------------- close
     def _close(self) -> None:
+        if self._closing:
+            return
         self._closing = True
         self._save_settings()
         self._stop_camera()
         self.inference.stopped.set()
+        if self._retiring_camera is not None:
+            self._retiring_camera.join(timeout=0.6)
         if self.inference.is_alive():
             self.inference.join(timeout=0.3)
         if pygame is not None:
@@ -1703,8 +1732,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Robot Control Monitor")
     parser.add_argument("--profile", choices=("auto", "desktop", "pi"), default="auto")
     parser.add_argument("--camera", type=int, default=None)
-    parser.add_argument("--fullscreen", action="store_true")
-    parser.add_argument("--windowed", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fullscreen", action="store_true")
+    mode.add_argument("--windowed", action="store_true")
+    mode.add_argument("--kiosk", action="store_true", help="cover the X screen without a window manager")
     args = parser.parse_args()
 
     profile = detect_profile(args.profile)
@@ -1716,11 +1747,16 @@ def main() -> None:
     if profile.name == "pi":
         cv2.setNumThreads(2)
 
-    app = RobotControlMonitor(profile, fullscreen)
+    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
+        parser.exit(1, "No X display. On Raspberry Pi OS Lite, run ./launch-pi.sh from the local console.\n")
+    app = RobotControlMonitor(profile, fullscreen, kiosk=args.kiosk)
     if args.camera is not None:
         app.camera_index = max(0, args.camera)
         app.camera_choice.set(str(app.camera_index))
-    app.mainloop()
+    try:
+        app.mainloop()
+    except KeyboardInterrupt:
+        app._close()
 
 
 if __name__ == "__main__":

@@ -29,6 +29,27 @@
 
 ---
 
+## 起動（Raspberry Pi OS Lite）
+
+Pi 4 / Pi 5 と **Raspberry Pi OS Lite 64-bit（Bookworm / Trixie）** を想定しています。Pi にコピーしたプロジェクトのディレクトリでセットアップします。
+
+```bash
+# 初回セットアップ
+./setup-pi.sh
+
+# Pi 本体のテキストコンソール（tty1 など）で起動
+./launch-pi.sh
+
+# USBカメラの番号を指定する場合
+./launch-pi.sh --camera 1
+```
+
+`setup-pi.sh` は Xorg、Tk、Python 仮想環境、CPU 版の PyTorch を含むアプリの依存パッケージをまとめてインストールします。一般ユーザーで実行すると、システムパッケージのインストール時だけ `sudo` を使います。途中で止まった場合は同じコマンドを再実行できます。
+
+起動スクリプトが専用の Xorg セッションを立ち上げ、モニターを枠なしの全画面で表示します。デスクトップ環境は不要です。セッション中は画面のブランクと省電力による消灯を無効にします。**Ctrl+Q** または **SETTINGS → QUIT** で終了すると、元のテキストコンソールに戻ります。SSH からはセットアップまで実行できます。
+
+同梱の `best.pt` で起動できます。変換済みの NCNN / ONNX が自動選択された場合、セットアップ時にその実行環境も入ります。推論が重い場合は、下の「Pi向けモデル変換」の手順で NCNN 版に切り替えられます。
+
 ## 起動（Mac / 開発PC）
 
 ```bash
@@ -125,7 +146,8 @@ brew install python-tk@3.14
 | `C` | 選択ターゲットで距離校正 |
 | `R` | カメラ再開（STOP後） |
 | `Esc` | 緊急停止 |
-| `F11` | 全画面切替 |
+| `F11` | 全画面切替（通常起動時） |
+| `Ctrl+Q` | 終了してコンソールに戻る（Lite の全画面起動時） |
 
 ### USBコントローラー（Nintendo Switch Pro Controller）
 
@@ -179,39 +201,23 @@ ROBOT_PANEL_MODEL=/path/to/best.pt .venv/bin/python app.py
 
 ```bash
 # NCNN（Pi 4/5 推奨）
+.venv/bin/python -m pip install ncnn
 .venv/bin/python export_pi_model.py --format ncnn --imgsz 320
 
 # ONNX も同時に作る場合
+.venv/bin/python -m pip install onnx onnxslim
 .venv/bin/python export_pi_model.py --format both --imgsz 320
 ```
 
-`models/robot_panel/best_ncnn_model/` ができると、`app.py` が自動で優先します。NCNN変換には `ncnn` パッケージが必要です（`requirements-pi.txt` 参照）。
+`models/robot_panel/best_ncnn_model/` ができると、`app.py` が自動で優先します。開発PCで変換した場合は、モデルのディレクトリごとPiにコピーし、Piの仮想環境にも `ncnn` をインストールしてください。ONNXで推論する場合は `onnxruntime` をインストールします。
 
 ---
 
-## Raspberry Pi への移植メモ（まだ実行しない）
+## Raspberry Pi のカメラと負荷調整
 
-現時点ではローカルのファイルをPi向けに整えただけです。実機へ持っていくときの手順です。
+USB カメラを想定しています。CSI カメラを使う場合は、Pi 側でカメラを認識できていても OpenCV の `VideoCapture` から直接使えない場合があります。
 
-1. **OS** : Raspberry Pi OS Bookworm 64-bit を推奨。
-2. **GUI/カメラ関連** :
-   ```bash
-   sudo apt update
-   sudo apt install -y python3-tk python3-opencv python3-pygame python3-pil python3-numpy
-   ```
-3. **Ultralytics** :
-   ```bash
-   python3 -m pip install -r requirements-pi.txt
-   ```
-   pipがシステムのOpenCVを置き換えてしまう場合は `requirements-pi.txt` のコメントにある `--no-deps` 手順を使ってください。
-4. **モデル変換** : 開発PCで `export_pi_model.py` を実行し、`best_ncnn_model/` をプロジェクトごとPiへコピー。
-5. **起動** :
-   ```bash
-   python3 app.py --profile pi
-   ```
-6. **カメラ** : USBカメラを推奨。CSIカメラは `libcamera` / V4L2 の設定が必要で、`cv2.VideoCapture(0)` で見えない場合があります。その場合はUSBカメラか、libcameraのV4L2互換設定を使ってください。
-7. **負荷調整** : まず `AI 320` / `1/2`。FPSが足りなければ `256` / `1/3`、`STAB OFF`、カメラ `640×480`。
-8. **表示** : Piでは全画面起動。設定は右オーバーレイで、下部の `STOP` は常に表示されます。
+まず `AI 320` / `1/2` を試してください。FPSが足りなければ `256` / `1/3`、`STAB OFF` に調整できます。
 
 ### 目安
 
@@ -247,13 +253,13 @@ ROBOT_PANEL_MODEL=/path/to/best.pt .venv/bin/python app.py
 - `SETTINGS` → `RECONNECT` を押す。
 - `CAMERA` の番号を `0`〜`3` で試す。
 - USBカメラの場合はデータ対応ケーブル・USBポートを確認。
-- CSIカメラは `libcamera` の設定を確認（上記「移植メモ」）。
+- CSIカメラは「Raspberry Pi のカメラと負荷調整」を参照。
 
 ### モデルエラーになる
 
 - `SETTINGS` → `SYSTEM` にエラー内容が出ます。カメラ画面自体は動きます。
 - `models/robot_panel/best.pt` の存在を確認。
-- NCNN/ONNXを使う場合は、変換時の `imgsz` とアプリの `AI` 設定を合わせる必要はありません（Ultralyticsが吸収します）が、極端に小さいと精度が落ちます。
+- 固定入力サイズの ONNX モデルを使う場合は、アプリの `AI` 設定を変換時の `imgsz` に合わせてください。
 
 ### コントローラーが検出されない
 
@@ -296,11 +302,13 @@ ROBOT_PANEL_MODEL=/path/to/best.pt .venv/bin/python app.py
 
 ```text
 app.py                     # メインアプリ
+launch-pi.sh               # Pi OS Liteのローカルコンソールから全画面起動
+setup-pi.sh                # Pi OS Liteの初回セットアップ
 controller_diagnostics.py  # コントローラー確認用
 export_pi_model.py         # NCNN / ONNX 変換
 merge_damage_panel_coco.py # 学習データ統合ユーティリティ
 models/robot_panel/        # 学習済みモデル
 requirements.txt           # Mac / 開発PC向け
-requirements-pi.txt        # Pi向けメモ
+requirements-pi.txt        # Pi向けPython依存パッケージ
 monitor_settings.json      # 自動生成（設定）
 ```
