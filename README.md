@@ -50,6 +50,24 @@ Pi 4 / Pi 5 と **Raspberry Pi OS Lite 64-bit（Bookworm / Trixie）** を想定
 
 同梱の `best.pt` で起動できます。変換済みの NCNN / ONNX が自動選択された場合、セットアップ時にその実行環境も入ります。推論が重い場合は、下の「Pi向けモデル変換」の手順で NCNN 版に切り替えられます。
 
+### SD カードから Wi-Fi・有線設定を変更
+
+Pi をシャットダウンして SD カードを Linux PC に挿し、`rootfs` をマウントします。PC 側に Python 3 と NetworkManager の `nmcli` があれば、番号で操作するメニューを開けます。Bookworm / Trixie の NetworkManager プロファイルが対象です。[Raspberry Pi のネットワーク設定](https://www.raspberrypi.com/documentation/computers/configuration.html)
+
+```bash
+# 自動検出
+sudo python3 -I pi-network-tui.py
+
+# rootfs を手動指定
+sudo python3 -I pi-network-tui.py "/media/$USER/rootfs"
+```
+
+- Wi-Fi と有線接続の追加・編集・削除。Wi-Fi は WPA2 / WPA3 Personal、オープン、非公開 SSID に対応します。
+- `優先Wi-Fi切替` で選んだプロファイルの自動接続をオンにし、ほかの自動接続 Wi-Fi より優先します。ほかの Wi-Fi は接続候補として残ります。
+- プロファイルごとに自動接続、優先度、IPv4 の DHCP／固定 IP、ゲートウェイ、DNS を設定できます。
+
+パスワードは端末に表示せず、SD の NetworkManager プロファイルに root 専用権限で保存します。作業後に SD を安全に取り外し、Pi を起動すると設定が反映されます。[NetworkManager のキーファイル形式](https://networkmanager.dev/docs/api/1.54.3/nm-settings-keyfile.html)
+
 ## 起動（Mac / 開発PC）
 
 ```bash
