@@ -7,7 +7,19 @@ pid_file="$session_dir/xinit.pid"
 socket="$session_dir/vnc.sock"
 log_file="$session_dir/session.log"
 
+hdmi_pid() {
+    main=$(systemctl show robot-monitor.service -p MainPID --value 2>/dev/null) || return 1
+    case "$main" in
+        ''|0|*[!0-9]*) return 1 ;;
+    esac
+    printf '%s\n' "$main"
+}
+
 running_pid() {
+    hdmi_pid || virtual_pid
+}
+
+virtual_pid() {
     IFS= read -r pid 2>/dev/null < "$pid_file" || return 1
     case "$pid" in
         ''|0|*[!0-9]*) return 1 ;;
@@ -24,14 +36,18 @@ usage() {
 }
 
 stop_session_now() {
-    if ! pid=$(running_pid); then
+    if hdmi_pid >/dev/null; then
+        echo "HDMI表示中です。停止・再起動は sudo systemctl stop または restart robot-monitor.service を使ってください。" >&2
+        return 1
+    fi
+    if ! pid=$(virtual_pid); then
         printf '仮想画面は停止中です。\n'
         return 0
     fi
     kill -TERM "$pid"
     printf 'Piの仮想画面を停止しています…\n'
     attempt=0
-    while running_pid >/dev/null; do
+    while virtual_pid >/dev/null; do
         attempt=$((attempt + 1))
         if [ "$attempt" -ge 20 ]; then
             printf '停止に時間がかかっています (PID %s)。\n' "$pid" >&2
@@ -43,6 +59,10 @@ stop_session_now() {
 }
 
 show_logs() {
+    if hdmi_pid >/dev/null; then
+        journalctl -b -u robot-monitor.service -n "${1:-40}" --no-pager
+        return
+    fi
     if [ -s "$log_file" ]; then
         tail -n "${1:-40}" "$log_file"
     else
@@ -191,7 +211,7 @@ if [ "$mode" != --foreground ]; then
         fi
         sleep 1
     done
-    printf '仮想画面はバックグラウンドで稼働中です。\n'
+    printf 'モニターセッションは稼働中です。\n'
     if [ "$mode" = --attach ]; then
         pid=$(running_pid)
         while [ "$(running_pid || :)" = "$pid" ]; do sleep 1; done

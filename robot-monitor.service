@@ -1,0 +1,30 @@
+[Unit]
+Description=Robot Control Monitor on HDMI
+After=systemd-user-sessions.service getty@tty1.service plymouth-quit-wait.service
+Conflicts=getty@tty1.service camera-hdmi.service
+StartLimitIntervalSec=0
+
+[Service]
+User=admin
+WorkingDirectory=/home/admin/Robot_Control_Monitor
+Environment=YOLO_OFFLINE=true
+Environment=PYTHONUNBUFFERED=1
+PAMName=login
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+UtmpIdentifier=tty1
+ExecStart=/usr/bin/startx /home/admin/Robot_Control_Monitor/hdmi-session.sh -- -nolisten tcp
+ExecStop=-/usr/bin/pkill -TERM -P ${MAINPID} -x xinit
+# xinit returns 1 when explicitly terminated. Restart=always still retries failures.
+SuccessExitStatus=1
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
