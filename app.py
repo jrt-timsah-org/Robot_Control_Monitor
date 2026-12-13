@@ -103,6 +103,13 @@ THERMAL_LOW = 68.0
 ROI_TOP = 1 / 3
 ROI_BOTTOM = 2 / 3
 
+# Aim HUD: the crosshair is 0°. The tape spans ±HUD_TAPE_RANGE_DEG, and the pitch
+# ladder uses the calibrated focal length (or a 62° horizontal FOV before calibration).
+HUD_TAPE_RANGE_DEG = 45.0
+HUD_FALLBACK_FOV_DEG = 62.0
+BGR_HUD = (135, 195, 135)
+BGR_HUD_DIM = (110, 165, 110)
+
 
 @dataclass(frozen=True)
 class Profile:
@@ -1443,6 +1450,25 @@ class RobotControlMonitor(tk.Tk):
             self.selected_index = min(self.selected_index, len(visible) - 1)
             self.selected_track = visible[self.selected_index]
 
+    def _aimed_track(
+        self, visible: list[DetectionTrack], view: View, frame_h: int, width: int
+    ) -> DetectionTrack | None:
+        """The panel the crosshair sits on, if the reticle is inside a detection."""
+        if not self.guide_enabled:
+            return None
+        aim_x = width // 2
+        aim_y = (view.y(ROI_TOP * frame_h) + view.y(ROI_BOTTOM * frame_h)) // 2
+        aimed = None
+        aimed_distance = 0.0
+        for track in visible:
+            x, y, w, h = view.box(track.x, track.y, track.w, track.h)
+            if not (x <= aim_x <= x + w and y <= aim_y <= y + h):
+                continue
+            distance = (x + w / 2 - aim_x) ** 2 + (y + h / 2 - aim_y) ** 2
+            if aimed is None or distance < aimed_distance:
+                aimed, aimed_distance = track, distance
+        return aimed
+
     # ------------------------------------------------------------------ draw
     def _render(self, frame: np.ndarray) -> None:
         self._consume_results()
@@ -1462,9 +1488,12 @@ class RobotControlMonitor(tk.Tk):
         visible = self._visible_tracks(frame_h)
         self.visible_tracks = visible
         self._sync_selection(visible)
+        aimed = self._aimed_track(visible, view, frame_h, width)
+        guide_target = aimed if aimed is not None else self.selected_track
 
-        self._draw_guide(canvas, view, frame_h, bool(visible))
-        self._draw_targets(canvas, view, visible)
+        self._draw_guide(canvas, view, frame_h, bool(visible), aimed is not None)
+        self._draw_hud(canvas, view, frame_h, frame_w, guide_target, aimed is not None)
+        self._draw_targets(canvas, view, visible, aimed)
 
         # Let PIL read BGR directly instead of converting a full frame with OpenCV.
         image = Image.frombuffer("RGB", (width, height), np.ascontiguousarray(canvas), "raw", "BGR", 0, 1)
@@ -1496,14 +1525,15 @@ class RobotControlMonitor(tk.Tk):
             self._render_count = 0
             self._fps_started = now
 
-    def _draw_guide(self, canvas: np.ndarray, view: View, frame_h: int, active: bool) -> None:
+    def _draw_guide(self, canvas: np.ndarray, view: View, frame_h: int, active: bool,
+                    aimed: bool) -> None:
         if not self.guide_enabled:
             return
         height, width = canvas.shape[:2]
         top = view.y(ROI_TOP * frame_h)
         bottom = view.y(ROI_BOTTOM * frame_h)
         margin = max(6, int(width * 0.035))
-        color = BGR_GREEN if active else BGR_AMBER
+        color = BGR_RED if aimed else (BGR_GREEN if active else BGR_AMBER)
         cv2.rectangle(canvas, (margin, top), (width - margin, bottom), color, 1, cv2.LINE_AA)
 
         length = max(14, min(44, int((bottom - top) * 0.18)))
@@ -1527,7 +1557,89 @@ class RobotControlMonitor(tk.Tk):
         cv2.line(canvas, (center_x - 10, center_y), (center_x + 10, center_y), color, 1, cv2.LINE_AA)
         cv2.line(canvas, (center_x, center_y - 10), (center_x, center_y + 10), color, 1, cv2.LINE_AA)
 
-    def _draw_targets(self, canvas: np.ndarray, view: View, visible: list[DetectionTrack]) -> None:
+    def _draw_hud(self, canvas: np.ndarray, view: View, frame_h: int, frame_w: int,
+                  target: DetectionTrack | None, aimed: bool) -> None:
+        """Fighter-style aim HUD: connector to the frame, pitch ladder, heading tape."""
+        if not self.guide_enabled:
+            return
+        height, width = canvas.shape[:2]
+        top = view.y(ROI_TOP * frame_h)
+        bottom = view.y(ROI_BOTTOM * frame_h)
+        cx = width // 2
+        cy = (top + bottom) // 2
+        focal = self.focal_length_px
+        if focal is None or focal <= 0:
+            focal = (frame_w / 2) / math.tan(math.radians(HUD_FALLBACK_FOV_DEG / 2))
+        aim_x = frame_w / 2.0
+        aim_y = (ROI_TOP + ROI_BOTTOM) / 2 * frame_h
+
+        # Thin line from the crosshair to the target frame, so the turn is obvious.
+        if target is not None:
+            x, y, w, h = view.box(target.x, target.y, target.w, target.h)
+            nx = min(max(cx, x), x + w)
+            ny = min(max(cy, y), y + h)
+            if (nx, ny) != (cx, cy):
+                cv2.line(canvas, (cx, cy), (nx, ny), BGR_HUD_DIM, 1, cv2.LINE_AA)
+                cv2.circle(canvas, (nx, ny), 3, BGR_HUD_DIM, 1, cv2.LINE_AA)
+
+        # Heading tape: the caret in the middle is straight ahead, L/R are turns.
+        tape_y = max(24, int(round(height * 0.045)))
+        half = min(260.0, width * 0.32)
+        px_per_deg = half / HUD_TAPE_RANGE_DEG
+        cv2.line(canvas, (cx - int(half), tape_y), (cx + int(half), tape_y),
+                 BGR_HUD, 1, cv2.LINE_AA)
+        for deg in range(-int(HUD_TAPE_RANGE_DEG), int(HUD_TAPE_RANGE_DEG) + 1, 5):
+            x = cx + int(round(deg * px_per_deg))
+            major = deg % 15 == 0
+            tick = 9 if major else 5
+            cv2.line(canvas, (x, tape_y), (x, tape_y - tick), BGR_HUD, 1, cv2.LINE_AA)
+            if not major:
+                continue
+            label = "0" if deg == 0 else (f"L{abs(deg)}" if deg < 0 else f"R{deg}")
+            text_w, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)[0]
+            cv2.putText(canvas, label, (x - text_w // 2, tape_y - tick - 4),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.36, BGR_HUD, 1, cv2.LINE_AA)
+        cv2.fillConvexPoly(canvas, np.array(
+            [(cx - 5, tape_y + 2), (cx + 5, tape_y + 2), (cx, tape_y + 9)], np.int32), BGR_HUD)
+
+        # Pitch ladder around the crosshair (0° = current aim).
+        for angle in (-20, -15, -10, -5, 5, 10, 15, 20):
+            y = view.y(aim_y - focal * math.tan(math.radians(angle)))
+            if y < 6 or y > height - 6:
+                continue
+            half_len = max(9, int(26 - abs(angle) * 0.7))
+            cv2.line(canvas, (cx - half_len, y), (cx + half_len, y), BGR_HUD, 1, cv2.LINE_AA)
+            if abs(angle) % 10 == 0:
+                cv2.putText(canvas, f"{angle:+d}", (cx + half_len + 6, y + 4),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.34, BGR_HUD, 1, cv2.LINE_AA)
+
+        if target is None:
+            return
+        # The target's bearing/elevation relative to the crosshair.
+        target_x = target.x + target.w / 2.0
+        target_y = target.y + target.h / 2.0
+        azimuth = math.degrees(math.atan2(target_x - aim_x, focal))
+        elevation = math.degrees(math.atan2(aim_y - target_y, focal))
+        color = BGR_RED if aimed else BGR_AMBER
+
+        marker_x = cx + int(round(clamp(azimuth, -HUD_TAPE_RANGE_DEG, HUD_TAPE_RANGE_DEG) * px_per_deg))
+        cv2.fillConvexPoly(canvas, np.array(
+            [(marker_x - 5, tape_y - 2), (marker_x + 5, tape_y - 2), (marker_x, tape_y - 10)],
+            np.int32), color)
+
+        marker_y = min(max(view.y(target_y), 6), height - 6)
+        cv2.fillConvexPoly(canvas, np.array(
+            [(cx + 36, marker_y), (cx + 46, marker_y - 5), (cx + 46, marker_y + 5)],
+            np.int32), color)
+
+        side = "0.0" if abs(azimuth) < 0.05 else f"{'L' if azimuth < 0 else 'R'}{abs(azimuth):.1f}"
+        text = f"AZ {side}  EL {elevation:+.1f}"
+        text_w, text_h = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)[0]
+        cv2.putText(canvas, text, (cx - text_w // 2, tape_y + 16 + text_h),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
+
+    def _draw_targets(self, canvas: np.ndarray, view: View, visible: list[DetectionTrack],
+                      aimed: DetectionTrack | None) -> None:
         now = time.monotonic()
         width = canvas.shape[1]
         font_scale = max(0.42, min(0.72, width / 1300))
@@ -1541,6 +1653,10 @@ class RobotControlMonitor(tk.Tk):
             if selected:
                 color = BGR_AMBER
                 box_thickness = thickness + 1
+            if track is aimed:
+                # The crosshair is on this panel.
+                color = BGR_RED
+                box_thickness = thickness + 2
             if hit:
                 color = BGR_GREEN if int(now * 12) % 2 else BGR_RED
                 box_thickness = thickness + 3
