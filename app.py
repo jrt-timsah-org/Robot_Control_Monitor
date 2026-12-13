@@ -867,6 +867,13 @@ class RobotControlMonitor(tk.Tk):
         self.distance_label = self._chip(stats, "DIST --", MUTED)
         self.distance_label.pack(side="left", padx=2)
 
+        # Keep the essential status and controls visible on small HDMI panels.
+        if self.winfo_screenwidth() < 1000:
+            for label in (self.power_label, self.temp_label, self.clock_label,
+                          self.ai_label, self.target_label, self.select_label,
+                          self.distance_label):
+                label.pack_forget()
+
         self.stage = tk.Frame(self, bg="#04070b")
         self.stage.pack(side="top", fill="both", expand=True)
         # Canvas, not a Label: a window-fitting surface whose size is bounded by the

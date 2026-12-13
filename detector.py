@@ -7,6 +7,7 @@ pre/post-processing matches Ultralytics' rectangular letterbox and NMS.
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import cv2
@@ -61,6 +62,13 @@ class NcnnDetector:
         self.class_names, self.imgsz = read_metadata(model_dir)
         self.input_name = self.net.input_names()[0]
         self.output_name = self.net.output_names()[0]
+        # Only this export has verified independent score (239) and box (238)
+        # branches. NCNN lazily executes the dependencies of each requested blob.
+        self._split_heads = hashlib.sha256(param.read_bytes()).hexdigest() == (
+            "9111206e330f1c3cdf5ea3e17b7f2a1318fa8e6089a4512afb3602c2a7eb03a2"
+        )
+        self._padded = np.full((self.imgsz, self.imgsz, 3), 114, np.uint8)
+        self._content_size = None
 
     def set_threads(self, threads: int) -> None:
         self.net.opt.num_threads = max(1, threads)
@@ -73,57 +81,86 @@ class NcnnDetector:
         new_w, new_h = int(round(width * ratio)), int(round(height * ratio))
         pad_w, pad_h = imgsz - new_w, imgsz - new_h
         left, top = int(round(pad_w / 2 - 0.1)), int(round(pad_h / 2 - 0.1))
-        if (new_w, new_h) != (width, height):
-            frame = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-        if pad_w or pad_h:
-            frame = cv2.copyMakeBorder(frame, top, pad_h - top, left, pad_w - left,
-                                       cv2.BORDER_CONSTANT, value=(114, 114, 114))
-        return np.ascontiguousarray(frame), ratio, left, top
+        if not (pad_w or pad_h):
+            image = frame if width == imgsz else cv2.resize(frame, (imgsz, imgsz))
+        else:
+            # Worker-local scratch. NCNN converts to its own planar buffer before reuse.
+            image = self._padded
+            if self._content_size != (new_w, new_h):
+                image.fill(114)
+                self._content_size = (new_w, new_h)
+            cv2.resize(frame, (new_w, new_h), dst=image[top:top + new_h, left:left + new_w])
+        return np.ascontiguousarray(image), ratio, left, top
 
-    def raw(self, frame: np.ndarray) -> tuple[np.ndarray, float, int, int]:
-        """Returns the model output, shaped (4 + classes, anchors), and the letterbox."""
+    def _prepare(self, frame: np.ndarray):
         ncnn = self._ncnn
         image, ratio, left, top = self.letterbox(frame)
         height, width = image.shape[:2]
         mat = ncnn.Mat.from_pixels(image, ncnn.Mat.PixelType.PIXEL_BGR2RGB, width, height)
         mat.substract_mean_normalize([], [1 / 255.0] * 3)
         extractor = self.net.create_extractor()
-        extractor.input(self.input_name, mat)
-        _, output = extractor.extract(self.output_name)
-        return np.array(output), ratio, left, top
+        if extractor.input(self.input_name, mat) != 0:
+            raise RuntimeError("NCNN input failed")
+        return extractor, ratio, left, top
+
+    @staticmethod
+    def _extract(extractor, name: str) -> np.ndarray:
+        status, output = extractor.extract(name)
+        if status != 0:
+            raise RuntimeError(f"NCNN extraction failed for {name}: {status}")
+        return np.array(output)
+
+    def raw(self, frame: np.ndarray) -> tuple[np.ndarray, float, int, int]:
+        """Returns the model output, shaped (4 + classes, anchors), and the letterbox."""
+        extractor, ratio, left, top = self._prepare(frame)
+        return self._extract(extractor, self.output_name), ratio, left, top
 
     def detect(self, frame: np.ndarray, confidence: float,
                iou: float = 0.7, max_det: int = 20) -> list[Detection]:
-        prediction, ratio, left, top = self.raw(frame)
-        scores_all = prediction[4:]
-        if scores_all.shape[0] == 1:
-            scores = scores_all[0]
-            classes = np.zeros(scores.shape, dtype=np.intp)
+        if self._split_heads:
+            extractor, ratio, left, top = self._prepare(frame)
+            scores = self._extract(extractor, "239")[0]
+            keep = scores > confidence
+            if not keep.any():
+                return []
+            prediction = self._extract(extractor, "238")
+            classes = None
         else:
-            classes = scores_all.argmax(0)
-            scores = scores_all[classes, np.arange(scores_all.shape[1])]
-        keep = scores >= confidence
-        if not keep.any():
-            return []
+            prediction, ratio, left, top = self.raw(frame)
+            scores_all = prediction[4:]
+            classes = scores_all.argmax(0) if len(scores_all) > 1 else None
+            scores = scores_all.max(0) if classes is not None else scores_all[0]
+            keep = scores > confidence
+            if not keep.any():
+                return []
+            if classes is not None:
+                classes = classes[keep]
         cx, cy, w, h = prediction[:4, keep]
-        scores, classes = scores[keep], classes[keep]
+        scores = scores[keep]
         x = (cx - w / 2 - left) / ratio
         y = (cy - h / 2 - top) / ratio
         boxes = np.stack([x, y, w / ratio, h / ratio], axis=1)
 
-        # Class-aware NMS, like Ultralytics: offset boxes so classes never overlap.
-        offset = classes[:, None] * 4096.0
-        shifted = boxes.copy()
-        shifted[:, :2] += offset
-        order = cv2.dnn.NMSBoxes(shifted.tolist(), scores.tolist(), confidence, iou, top_k=max_det)
         frame_h, frame_w = frame.shape[:2]
+        shifted = boxes
+        if classes is not None:
+            shifted = boxes.copy()
+            shifted[:, :2] += classes[:, None] * (float(np.ptp(boxes)) * 2 + 1)
+        # top_k limits candidates BEFORE suppression. Dense duplicates of one
+        # panel must not displace the remaining panels from consideration.
+        order = cv2.dnn.NMSBoxes(shifted.tolist(), scores.tolist(), confidence, iou)
         detections: list[Detection] = []
-        for index in np.asarray(order).reshape(-1)[:max_det]:
+        for index in np.asarray(order).reshape(-1):
+            if len(detections) >= max_det:
+                break
             bx, by, bw, bh = boxes[index]
             x1 = int(max(0.0, min(frame_w, bx)))
             y1 = int(max(0.0, min(frame_h, by)))
             x2 = int(max(0.0, min(frame_w, bx + bw)))
             y2 = int(max(0.0, min(frame_h, by + bh)))
-            name = self.class_names[classes[index]] if classes[index] < len(self.class_names) else str(classes[index])
+            if x2 <= x1 or y2 <= y1:
+                continue
+            label = classes[index] if classes is not None else 0
+            name = self.class_names[label] if label < len(self.class_names) else str(label)
             detections.append((x1, y1, x2 - x1, y2 - y1, name, float(scores[index])))
         return detections

@@ -75,6 +75,8 @@ sudo systemctl enable --now robot-monitor.service
 
 HDMI 表示中は SSH 経由の VNC でも同じ画面を操作できます。VNC の TCP ポートは開きません。ビューアを閉じてもカメラは動作し、アプリを終了すると約5秒後に再起動します。以下の仮想画面用メニューの停止・再起動操作は HDMI 表示には使えません。
 
+起動時に接続された最初の HDMI ディスプレイの推奨解像度を選択します。この専用画面では他の映像出力を無効にします。ディスプレイを後から接続した場合はサービスを再起動してください。画面の端が切れる場合はディスプレイ側のオーバースキャン設定も確認してください。
+
 - 再起動するには `sudo systemctl restart robot-monitor.service` を実行します。
 - 自動起動を解除するには `sudo systemctl disable --now robot-monitor.service` を実行し、`sudo systemctl enable --now getty@tty1.service` でコンソールに戻します。以前のカメラ単独表示へ戻す場合は tty1 のコンソールの代わりに `sudo systemctl enable --now camera-hdmi.service` を実行します。
 
