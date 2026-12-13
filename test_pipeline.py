@@ -9,8 +9,8 @@ import cv2
 import numpy as np
 
 from app import (CameraWorker, InferenceResult, InferenceWorker, PreviewTone, PROFILES,
-                 RobotControlMonitor, Stabilizer)
-from detector import NcnnDetector
+                 RobotControlMonitor, Stabilizer, guide_roi_y)
+from detector import NcnnDetector, _cluster_rois
 
 
 MODEL = Path(__file__).parent / "models/robot_panel/best_ncnn_model"
@@ -90,7 +90,7 @@ class PipelineTests(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("ncnn"), "NCNN not installed")
     def test_bundled_model_matches_full_graph(self):
-        model = NcnnDetector(MODEL, 1)
+        model = NcnnDetector(MODEL, 1, bf16=False)
         if not model.dynamic:
             self.skipTest("Custom NCNN graph uses its exported input size")
         for h, w in [(480, 640), (640, 480), (319, 517), (320, 320)]:
@@ -117,6 +117,53 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(model.detect(frame, .35), [])
         model.set_threads(1)
         self.assertIs(model.net, original)
+
+    @unittest.skipUnless(importlib.util.find_spec("ncnn"), "NCNN not installed")
+    def test_sparse_box_head_and_bf16_match(self):
+        # Far-apart candidate clusters stay disjoint instead of merging across the frame.
+        rois = _cluster_rois(np.array([5, 5, 25]), np.array([4, 5, 35]), 32, 40)
+        self.assertEqual(len(rois), 2)
+        frame = np.random.default_rng(11).integers(0, 256, (480, 640, 3), np.uint8)
+        for bf16 in (False, True):
+            with self.subTest(bf16=bf16):
+                model = NcnnDetector(MODEL, 1, bf16=bf16)
+                if not model.dynamic:
+                    self.skipTest("Custom NCNN graph")
+                self.assertEqual(len(model._box_nets), 3)
+                ex, *_ = model._prepare(frame, 320)
+                full = model._candidates(ex, 0.0)
+                thresh = float(np.sort(full[4])[-12])
+                ex, *_ = model._prepare(frame, 320)
+                sparse = model._candidates(ex, thresh)
+                mask = full[4] > thresh
+                self.assertGreater(sparse.shape[1], 0)
+                self.assertLess(sparse.shape[1], 40)
+                np.testing.assert_allclose(sparse[:4], full[:4, mask], atol=0.05)
+                np.testing.assert_allclose(sparse[4], full[4, mask], atol=1e-5)
+
+    @unittest.skipUnless(importlib.util.find_spec("ncnn"), "NCNN not installed")
+    def test_guide_band_roi_and_direct_handoff(self):
+        self.assertEqual(guide_roi_y(480, 640, True), (80, 400))
+        self.assertIsNone(guide_roi_y(480, 640, False))
+        self.assertIsNone(guide_roi_y(640, 480, True))
+        model = NcnnDetector(MODEL, 1)
+        if not model.dynamic:
+            self.skipTest("Custom NCNN graph")
+        frame = np.zeros((480, 640, 3), np.uint8)
+        for size, exp_h in [(256, 128), (320, 160), (480, 256), (640, 320), (960, 480)]:
+            with self.subTest(size=size):
+                boxes = model.detect(frame, .001, imgsz=size, roi_y=(80, 400))
+                self.assertEqual(model.input_size, (size, exp_h))
+                self.assertTrue(boxes)
+                for x, y, w, h, *_ in boxes:
+                    self.assertTrue(0 <= x < x + w <= 640 and 0 <= y < y + h <= 480)
+        ui = Mock(inference=InferenceWorker(MODEL, 1), _next_inference=0.0)
+        ui.inference.state = "ready"
+        ui._infer_spec = (True, 3, 0.35, 320, True, 0.0)
+        RobotControlMonitor._submit_inference(ui, frame)
+        gen, queued, conf, imgsz, roi_y = ui.inference.requests.get_nowait()
+        self.assertEqual((gen, conf, imgsz, roi_y), (3, 0.35, 320, (80, 400)))
+        self.assertIs(queued, frame)
 
     @unittest.skipUnless(importlib.util.find_spec("ncnn"), "NCNN not installed")
     def test_switch_inference_sizes_without_reloading(self):
