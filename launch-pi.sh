@@ -7,6 +7,9 @@ python="$project_dir/.venv/bin/python"
 # startx runs this branch after the dedicated X server is ready.
 if [ "${1:-}" = "--x-session" ]; then
     shift
+    if [ "${ROBOT_MONITOR_HDMI_CONFIGURED:-}" != 1 ]; then
+        "$project_dir/configure-hdmi.sh"
+    fi
     xset s off
     xset -dpms 2>/dev/null || :
     exec "$python" "$project_dir/app.py" --profile pi --kiosk "$@"
