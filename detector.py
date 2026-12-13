@@ -8,12 +8,19 @@ pre/post-processing matches Ultralytics' rectangular letterbox and NMS.
 from __future__ import annotations
 
 import hashlib
+import math
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 Detection = tuple[int, int, int, int, str, float]
+
+# Only the bundled YOLO graph has these verified pre-reshape feature maps.
+# Each tuple contains stride, class logits and four 16-bin box distributions.
+_HEADS = ((8, "203", "184"), (16, "209", "190"), (32, "215", "196"))
+_BINS = np.arange(16, dtype=np.float32)
+IMGSZ_CHOICES = (256, 320, 480, 640, 960)
 
 
 def read_metadata(model_dir: Path) -> tuple[tuple[str, ...], int]:
@@ -50,52 +57,64 @@ class NcnnDetector:
         import ncnn
 
         self._ncnn = ncnn
-        self.net = ncnn.Net()
-        self.net.opt.num_threads = threads
-        self.net.opt.use_vulkan_compute = False
+        self._model_dir = model_dir
+        self._nets = {}
+        self.set_threads(threads)
         param = model_dir / "model.ncnn.param"
-        weights = model_dir / "model.ncnn.bin"
-        if self.net.load_param(str(param)) != 0 or self.net.load_model(str(weights)) != 0:
-            raise RuntimeError(f"Could not load NCNN model from {model_dir}")
-        # Ultralytics bakes the anchor grid into the NCNN graph, so the input must be
-        # exactly the exported square size.
+        # raw() retains the original fixed-grid export for comparison and custom graphs.
         self.class_names, self.imgsz = read_metadata(model_dir)
         self.input_name = self.net.input_names()[0]
         self.output_name = self.net.output_names()[0]
-        # Only this export has verified independent score (239) and box (238)
-        # branches. NCNN lazily executes the dependencies of each requested blob.
-        self._split_heads = hashlib.sha256(param.read_bytes()).hexdigest() == (
+        self.dynamic = hashlib.sha256(param.read_bytes()).hexdigest() == (
             "9111206e330f1c3cdf5ea3e17b7f2a1318fa8e6089a4512afb3602c2a7eb03a2"
         )
+        self.input_size = (self.imgsz, self.imgsz)
         self._padded = np.full((self.imgsz, self.imgsz, 3), 114, np.uint8)
         self._content_size = None
 
     def set_threads(self, threads: int) -> None:
-        self.net.opt.num_threads = max(1, threads)
+        # NCNN packs convolution weights for the load-time thread count.
+        # Lazily build one network per power setting on the inference thread.
+        threads = max(1, threads)
+        if threads not in self._nets:
+            net = self._ncnn.Net()
+            net.opt.num_threads = threads
+            net.opt.use_vulkan_compute = False
+            param = self._model_dir / "model.ncnn.param"
+            weights = self._model_dir / "model.ncnn.bin"
+            if net.load_param(str(param)) != 0 or net.load_model(str(weights)) != 0:
+                raise RuntimeError(f"Could not load NCNN model from {self._model_dir}")
+            self._nets[threads] = net
+        self.net = self._nets[threads]
 
-    def letterbox(self, frame: np.ndarray) -> tuple[np.ndarray, float, int, int]:
-        """Scales the long side to the model size and pads the rest, centered."""
-        imgsz = self.imgsz
+    def letterbox(self, frame: np.ndarray, size: int | None = None) -> tuple[np.ndarray, float, int, int]:
+        """Use a square for the original graph, or minimal stride-aligned padding."""
+        imgsz = self.imgsz if size is None else size
         height, width = frame.shape[:2]
-        ratio = min(imgsz / height, imgsz / width)
-        new_w, new_h = int(round(width * ratio)), int(round(height * ratio))
+        ratio = imgsz / max(height, width)
+        new_w, new_h = max(1, round(width * ratio)), max(1, round(height * ratio))
         pad_w, pad_h = imgsz - new_w, imgsz - new_h
-        left, top = int(round(pad_w / 2 - 0.1)), int(round(pad_h / 2 - 0.1))
-        if not (pad_w or pad_h):
-            image = frame if width == imgsz else cv2.resize(frame, (imgsz, imgsz))
-        else:
-            # Worker-local scratch. NCNN converts to its own planar buffer before reuse.
-            image = self._padded
-            if self._content_size != (new_w, new_h):
-                image.fill(114)
-                self._content_size = (new_w, new_h)
-            cv2.resize(frame, (new_w, new_h), dst=image[top:top + new_h, left:left + new_w])
-        return np.ascontiguousarray(image), ratio, left, top
+        if size is not None:
+            pad_w, pad_h = pad_w % 32, pad_h % 32
+        left, top = pad_w // 2, pad_h // 2
+        out_w, out_h = new_w + pad_w, new_h + pad_h
+        if (out_w, out_h) == (width, height) and not (pad_w or pad_h):
+            return np.ascontiguousarray(frame), ratio, left, top
+        if self._padded.shape[:2] != (out_h, out_w):
+            self._padded = np.empty((out_h, out_w, 3), np.uint8)
+            self._content_size = None
+        if self._content_size != (new_w, new_h):
+            if pad_w or pad_h:
+                self._padded.fill(114)
+            self._content_size = (new_w, new_h)
+        cv2.resize(frame, (new_w, new_h), dst=self._padded[top:top + new_h, left:left + new_w])
+        return self._padded, ratio, left, top
 
-    def _prepare(self, frame: np.ndarray):
+    def _prepare(self, frame: np.ndarray, size: int | None = None):
         ncnn = self._ncnn
-        image, ratio, left, top = self.letterbox(frame)
+        image, ratio, left, top = self.letterbox(frame, size)
         height, width = image.shape[:2]
+        self.input_size = (width, height)
         mat = ncnn.Mat.from_pixels(image, ncnn.Mat.PixelType.PIXEL_BGR2RGB, width, height)
         mat.substract_mean_normalize([], [1 / 255.0] * 3)
         extractor = self.net.create_extractor()
@@ -108,22 +127,52 @@ class NcnnDetector:
         status, output = extractor.extract(name)
         if status != 0:
             raise RuntimeError(f"NCNN extraction failed for {name}: {status}")
-        return np.array(output)
+        # The buffer holds a reference to the NCNN Mat. Gather only selected
+        # cells, without copying whole 64-channel box maps at high resolution.
+        return np.asarray(output)
 
     def raw(self, frame: np.ndarray) -> tuple[np.ndarray, float, int, int]:
         """Returns the model output, shaped (4 + classes, anchors), and the letterbox."""
         extractor, ratio, left, top = self._prepare(frame)
         return self._extract(extractor, self.output_name), ratio, left, top
 
+    def _candidates(self, extractor, confidence: float) -> np.ndarray:
+        """Decode only confident cells, bypassing the fixed 320px grid and reshapes."""
+        if confidence >= 1:
+            return np.empty((5, 0), np.float32)
+        threshold = math.log(confidence / (1 - confidence)) if confidence > 0 else -math.inf
+        chunks = []
+        for stride, score_name, box_name in _HEADS:
+            logits = self._extract(extractor, score_name)[0]
+            y, x = np.nonzero(logits > threshold)
+            if not x.size:
+                continue
+            scores = 1 / (1 + np.exp(-np.clip(logits[y, x], -80, 80)))
+            # NCNN evaluates this box branch only if this scale had candidates.
+            features = self._extract(extractor, box_name)
+            if features.shape != (64, *logits.shape):
+                raise RuntimeError(f"Unexpected NCNN box shape: {features.shape}")
+            bins = features[:, y, x].reshape(4, 16, -1)
+            weights = np.exp(bins - bins.max(axis=1, keepdims=True))
+            distances = (weights * _BINS[None, :, None]).sum(axis=1) / weights.sum(axis=1)
+            lft, top, right, bottom = distances
+            cx = x.astype(np.float32) + 0.5 + (right - lft) * 0.5
+            cy = y.astype(np.float32) + 0.5 + (bottom - top) * 0.5
+            chunks.append(np.stack((cx * stride, cy * stride, (lft + right) * stride,
+                                    (top + bottom) * stride, scores)))
+        return np.concatenate(chunks, axis=1) if chunks else np.empty((5, 0), np.float32)
+
     def detect(self, frame: np.ndarray, confidence: float,
-               iou: float = 0.7, max_det: int = 20) -> list[Detection]:
-        if self._split_heads:
-            extractor, ratio, left, top = self._prepare(frame)
-            scores = self._extract(extractor, "239")[0]
-            keep = scores > confidence
-            if not keep.any():
+               iou: float = 0.7, max_det: int = 20, *, imgsz: int | None = None) -> list[Detection]:
+        if self.dynamic:
+            size = self.imgsz if imgsz is None else imgsz
+            if size not in IMGSZ_CHOICES:
+                raise ValueError(f"Unsupported NCNN resolution: {size}")
+            extractor, ratio, left, top = self._prepare(frame, size)
+            candidates = self._candidates(extractor, confidence)
+            if not candidates.shape[1]:
                 return []
-            prediction = self._extract(extractor, "238")
+            cx, cy, w, h, scores = candidates
             classes = None
         else:
             prediction, ratio, left, top = self.raw(frame)
@@ -135,8 +184,8 @@ class NcnnDetector:
                 return []
             if classes is not None:
                 classes = classes[keep]
-        cx, cy, w, h = prediction[:4, keep]
-        scores = scores[keep]
+            cx, cy, w, h = prediction[:4, keep]
+            scores = scores[keep]
         x = (cx - w / 2 - left) / ratio
         y = (cy - h / 2 - top) / ratio
         boxes = np.stack([x, y, w / ratio, h / ratio], axis=1)
@@ -145,7 +194,8 @@ class NcnnDetector:
         shifted = boxes
         if classes is not None:
             shifted = boxes.copy()
-            shifted[:, :2] += classes[:, None] * (float(np.ptp(boxes)) * 2 + 1)
+            stride = np.ptp(boxes[:, 0]) + boxes[:, 2].max() + 1
+            shifted[:, 0] += classes * stride
         # top_k limits candidates BEFORE suppression. Dense duplicates of one
         # panel must not displace the remaining panels from consideration.
         order = cv2.dnn.NMSBoxes(shifted.tolist(), scores.tolist(), confidence, iou)

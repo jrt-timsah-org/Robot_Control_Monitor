@@ -19,6 +19,8 @@ import math
 import os
 import platform
 import queue
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -41,6 +43,8 @@ if sys.platform == "darwin":
 import cv2
 import numpy as np
 from PIL import Image, ImageTk
+
+from detector import Detection, IMGSZ_CHOICES, NcnnDetector
 
 try:
     import pygame
@@ -68,10 +72,24 @@ BGR_AMBER = (36, 191, 251)
 BGR_RED = (103, 82, 251)
 DARK_BGR = (26, 17, 6)  # Tag text on top of a bright accent rectangle.
 
+
+def hdmi_geometry(xrandr_output: str) -> tuple[int, int, int, int] | None:
+    """Return the active HDMI output's dimensions and position from xrandr."""
+    for line in xrandr_output.splitlines():
+        match = re.match(r"^HDMI\S*\s+connected\s+(?:primary\s+)?(\d+)x(\d+)\+(\d+)\+(\d+)", line)
+        if match:
+            return tuple(map(int, match.groups()))
+    return None
+
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_MODEL_DIR = PROJECT_DIR / "models" / "robot_panel"
 SETTINGS_PATH = PROJECT_DIR / "monitor_settings.json"
-IMGSZ_CHOICES = (256, 320, 480, 640, 960)
+PI_CAPTURE = {
+    "640×480 YUYV": (640, 480, "YUYV"),
+    "320×240 YUYV": (320, 240, "YUYV"),
+    "640×480 MJPG": (640, 480, "MJPG"),
+    "320×240 MJPG": (320, 240, "MJPG"),
+}
 
 
 @dataclass(frozen=True)
@@ -310,80 +328,97 @@ class Stabilizer:
 
     def reset(self) -> None:
         self.previous: np.ndarray | None = None
-        self.trajectory = np.zeros(3, dtype=np.float32)
-        self.smoothed = np.zeros(3, dtype=np.float32)
+        self.correction = np.zeros(3)
+        self.shape = None
 
     def apply(self, frame: np.ndarray) -> np.ndarray:
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        # Estimate motion on a ~320px-wide copy: the largest CPU saving here.
-        factor = min(1.0, 320.0 / max(gray.shape[1], 1))
-        small = cv2.resize(gray, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA) if factor < 1 else gray
-        if self.previous is None:
-            self.previous = small
-            return frame
-
-        points = cv2.goodFeaturesToTrack(
-            self.previous, maxCorners=80, qualityLevel=0.02, minDistance=12, blockSize=5
-        )
-        if points is None or len(points) < 8:
-            self.previous = small
-            return frame
-
-        next_points, valid, _ = cv2.calcOpticalFlowPyrLK(
-            self.previous,
-            small,
-            points,
-            None,
-            winSize=(21, 21),
-            maxLevel=3,
-            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03),
-        )
-        self.previous = small
-        if next_points is None or valid is None:
-            return frame
-        valid = valid.ravel().astype(bool)
-        if valid.sum() < 8:
-            return frame
-
-        transform, _ = cv2.estimateAffinePartial2D(
-            points[valid], next_points[valid], method=cv2.RANSAC
-        )
-        if transform is None:
-            return frame
-        dx = transform[0, 2] / factor
-        dy = transform[1, 2] / factor
-        angle = float(np.arctan2(transform[1, 0], transform[0, 0]))
-
-        # Ignore implausible estimates caused by a tracking failure.
-        if abs(dx) > 45 or abs(dy) > 45 or abs(angle) > np.deg2rad(8):
-            return frame
-
-        self.trajectory += (dx, dy, angle)
-        smoothing = 0.84
-        self.smoothed = smoothing * self.smoothed + (1 - smoothing) * self.trajectory
-        correction = self.smoothed - self.trajectory
-        stabilized_dx, stabilized_dy, stabilized_angle = (dx, dy, angle) + correction
-        cos_a, sin_a = np.cos(stabilized_angle), np.sin(stabilized_angle)
-        matrix = np.array(
-            [[cos_a, -sin_a, stabilized_dx], [sin_a, cos_a, stabilized_dy]], dtype=np.float32
-        )
         height, width = frame.shape[:2]
-        stabilized = cv2.warpAffine(
-            frame, matrix, (width, height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
-        )
-        crop = 0.025
-        x, y = int(width * crop), int(height * crop)
-        inner = stabilized[y : height - y, x : width - x]
-        return cv2.resize(inner, (width, height), interpolation=cv2.INTER_LINEAR)
+        if self.shape != frame.shape:
+            self.reset()
+            self.shape = frame.shape
+        factor = min(1.0, 320 / width)
+        reduced = cv2.resize(frame, None, fx=factor, fy=factor, interpolation=cv2.INTER_LINEAR) if factor < 1 else frame
+        small = cv2.cvtColor(reduced, cv2.COLOR_BGR2GRAY)
+        motion = self._motion(small)
+        self.previous = small
+        if motion is None:
+            self.correction.fill(0)
+        else:
+            # The current image already includes the measured motion.
+            self.correction = 0.84 * (self.correction - motion)
+
+        # Budget a fixed 2.5% margin per side. Limit rotation and translation
+        # together, then combine compensation and zoom in one resampling pass.
+        dx, dy, angle = self.correction
+        scale = max(1., (abs(dx) + abs(angle)*height/2) / (0.024*width),
+                    (abs(dy) + abs(angle)*width/2) / (0.024*height))
+        self.correction /= scale
+        dx, dy, angle = self.correction
+        center = ((width - 1) / 2, (height - 1) / 2)
+        matrix = cv2.getRotationMatrix2D(center, -math.degrees(angle), 1 / 0.95)
+        matrix[:, 2] += (dx, dy)
+        return cv2.warpAffine(frame, matrix, (width, height), flags=cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_REPLICATE)
+
+    def _motion(self, small: np.ndarray) -> np.ndarray | None:
+        if self.previous is None:
+            return None
+        points = cv2.goodFeaturesToTrack(self.previous, 80, 0.02, 12, blockSize=5)
+        if points is None or len(points) < 8:
+            return None
+        tracked, valid, _ = cv2.calcOpticalFlowPyrLK(
+            self.previous, small, points, None, winSize=(17, 17), maxLevel=2,
+            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 0.03))
+        if tracked is None or valid is None:
+            return None
+        mask = valid.ravel().astype(bool)
+        if mask.sum() < 8:
+            return None
+        transform, inliers = cv2.estimateAffinePartial2D(
+            points[mask], tracked[mask], method=cv2.RANSAC, ransacReprojThreshold=1.5)
+        if transform is None or inliers.sum() < max(6, mask.sum() * 0.6):
+            return None
+        h, w = small.shape
+        center = np.array([(w - 1) / 2, (h - 1) / 2])
+        offset = transform[:, :2] @ center + transform[:, 2] - center
+        angle = math.atan2(transform[1, 0], transform[0, 0])
+        if np.linalg.norm(offset) > w * 0.08 or abs(angle) > math.radians(8):
+            return None
+        return np.array([offset[0] * self.shape[1] / w, offset[1] * self.shape[0] / h, angle])
+
+
+class PreviewTone:
+    """Smooth shadow lift for dim previews, with no change to detector inputs."""
+
+    def __init__(self) -> None:
+        self.level = None
+        x = np.arange(256) / 255
+        self.tables = [np.rint(255 * x ** (1 - i / 100)).astype(np.uint8) for i in range(36)]
+
+    def apply(self, canvas: np.ndarray, *, in_place: bool = True) -> np.ndarray:
+        sample = cv2.resize(canvas, (64, 36), interpolation=cv2.INTER_LINEAR)
+        brightness = cv2.mean(cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY))[0]
+        target = clamp((105 - brightness) * 0.55, 0, 35)
+        if self.level is None:
+            self.level = target
+        self.level += (target - self.level) * 0.12
+        index = round(self.level)
+        if index:
+            return cv2.LUT(canvas, self.tables[index], dst=canvas if in_place else None)
+        return canvas
 
 
 class CameraWorker(threading.Thread):
     """Owns cv2.VideoCapture and reconnects automatically after USB dropouts."""
 
-    def __init__(self, index: int, profile: Profile) -> None:
+    def __init__(self, index: int, profile: Profile, capture_mode: str = "") -> None:
         super().__init__(name="camera", daemon=True)
         self.index = index
         self.profile = profile
+        self.capture_mode = capture_mode
+        self.format_label = ""
+        self.decode_ms = 0.0
+        self.force_mjpg = False
         self.lock = threading.Lock()
         self.frame: np.ndarray | None = None
         self.seq = 0
@@ -395,6 +430,7 @@ class CameraWorker(threading.Thread):
         # grab() only dequeues the USB buffer; retrieve() does the MJPG decode.
         # Decoding just the frames the UI will show saves a large share of a core.
         self.decode_fps = float(profile.camera_fps)
+        self.stabilize = profile.stabilize
 
     @staticmethod
     def _backend() -> int:
@@ -414,13 +450,26 @@ class CameraWorker(threading.Thread):
             if not capture.isOpened():
                 capture.release()
                 return None
-            # MJPG keeps USB cameras at full frame rate on the Pi's limited USB bus.
+            width, height, codec = PI_CAPTURE.get(self.capture_mode, (
+                self.profile.camera_width, self.profile.camera_height, "MJPG"))
+            if self.force_mjpg:
+                codec = "MJPG"
+            # At VGA the Pi can often trade spare USB bandwidth for much cheaper
+            # YUYV conversion. Keep MJPG for cameras with low raw frame rates.
             if sys.platform.startswith("linux"):
-                capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-            capture.set(cv2.CAP_PROP_FRAME_WIDTH, self.profile.camera_width)
-            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.profile.camera_height)
+                capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*codec))
+            capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
             capture.set(cv2.CAP_PROP_FPS, self.profile.camera_fps)
             capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            fps = capture.get(cv2.CAP_PROP_FPS)
+            fourcc = int(capture.get(cv2.CAP_PROP_FOURCC))
+            actual = "".join(chr((fourcc >> shift) & 255) for shift in (0, 8, 16, 24))
+            if codec == "YUYV" and (actual != codec or 0 < fps < self.profile.camera_fps - 1):
+                capture.release()
+                self.force_mjpg = True
+                return self._open()
+            self.format_label = f"{actual if actual.isprintable() else 'USB'} {fps:g} fps"
             keep_camera_frame_rate(self.index)
             return capture
         except cv2.error:
@@ -443,6 +492,8 @@ class CameraWorker(threading.Thread):
     def run(self) -> None:
         capture: cv2.VideoCapture | None = None
         next_decode = 0.0
+        stabilizer = Stabilizer()
+        active = self.stabilize
         while not self.stopped.is_set():
             if capture is None:
                 capture = self._open()
@@ -450,6 +501,8 @@ class CameraWorker(threading.Thread):
                     self._offline("CAMERA OFFLINE")
                     self.stopped.wait(0.7)
                     continue
+                stabilizer.reset()
+                next_decode = 0.0
                 self._offline("CONNECTING")
                 self.failures = 0
 
@@ -464,13 +517,23 @@ class CameraWorker(threading.Thread):
                     if now < next_decode - 0.4 * interval:
                         self.failures = 0
                         continue
-                    next_decode = max(now, next_decode + interval)
+                    # Keep fractional cadence (e.g. 30 -> 20 fps), but skip
+                    # elapsed deadlines after a stall instead of decoding a burst.
+                    if now - next_decode > interval:
+                        next_decode = now
+                    next_decode += interval
+                    started = time.perf_counter()
                     ok, frame = capture.retrieve()
+                    elapsed = (time.perf_counter() - started) * 1000
+                    self.decode_ms += 0.1 * (elapsed - self.decode_ms)
             except cv2.error:
                 ok, frame = False, None
             if not ok or frame is None:
                 self.failures += 1
                 if self.failures >= 12:
+                    # Some UVC devices accept YUYV but run out of USB bandwidth
+                    # only when streaming actually starts.
+                    self.force_mjpg = True
                     self._offline("SIGNAL LOST")
                     capture.release()
                     capture = None
@@ -480,6 +543,17 @@ class CameraWorker(threading.Thread):
                 continue
 
             self.failures = 0
+            if active != self.stabilize:
+                active = self.stabilize
+                stabilizer.reset()
+                with self.lock:
+                    self.stream += 1
+                    self.frame = None
+            if active:
+                try:
+                    frame = stabilizer.apply(frame)
+                except cv2.error:
+                    stabilizer.reset()
             with self.lock:
                 self.connected = True
                 self.message = "LIVE"
@@ -489,6 +563,15 @@ class CameraWorker(threading.Thread):
         if capture is not None:
             capture.release()
         self._offline("STOPPED")
+
+
+@dataclass
+class InferenceResult:
+    generation: int
+    detections: list[Detection]
+    latency_ms: float
+    input_size: tuple[int, int] | None
+    error: str = ""
 
 
 class InferenceWorker(threading.Thread):
@@ -502,12 +585,11 @@ class InferenceWorker(threading.Thread):
         super().__init__(name="yolo-inference", daemon=True)
         self.model_path = model_path
         self.requests: queue.Queue = queue.Queue(maxsize=1)
-        self.results: queue.Queue = queue.Queue(maxsize=1)
+        self.results: queue.Queue[InferenceResult] = queue.Queue(maxsize=1)
         self.stopped = threading.Event()
         self.state = "loading"  # loading | ready | error
         self.error = ""
         self.class_names: tuple[str, ...] = ()
-        self.latency_ms = 0.0
         self.backend = ""
         self.fixed_imgsz: int | None = None
         self.busy = False
@@ -517,52 +599,52 @@ class InferenceWorker(threading.Thread):
         self._torch = None
 
     def submit(self, generation: int, frame: np.ndarray, confidence: float, imgsz: int) -> None:
-        # Replace any waiting frame so the worker always starts on the newest one.
+        # Capture publishes a fresh array. Rendering writes only to the resized
+        # canvas, so a reference keeps this immutable snapshot alive without copying.
         try:
             self.requests.get_nowait()
         except queue.Empty:
             pass
         try:
-            self.requests.put_nowait((generation, frame.copy(), confidence, imgsz))
+            self.requests.put_nowait((generation, frame, confidence, imgsz))
         except queue.Full:
             pass
 
-    def _publish(self, generation: int, detections: list[tuple[int, int, int, int, str, float]]) -> None:
-        while True:
-            try:
-                self.results.get_nowait()
-            except queue.Empty:
-                break
+    def _publish(self, result: InferenceResult) -> None:
         try:
-            self.results.put_nowait((generation, detections))
-        except queue.Full:
+            self.results.get_nowait()
+        except queue.Empty:
             pass
+        self.results.put_nowait(result)
 
     def _apply_threads(self) -> None:
         threads = max(1, self.threads)
         if threads == self._applied_threads:
             return
-        self._applied_threads = threads
         if self._ncnn is not None:
             self._ncnn.set_threads(threads)
         elif self._torch is not None:
             # PyTorch keeps its previous default (half the cores, up to 4) unless a frugal mode asks for one.
             self._torch.set_num_threads(1 if threads == 1 else max(1, min(4, (os.cpu_count() or 2) // 2)))
 
+        self._applied_threads = threads
+
     def _load(self) -> None:
         path = self.model_path
         if path.is_dir() and path.name.endswith("_ncnn_model"):
             try:
-                from detector import NcnnDetector
-
-                self._ncnn = NcnnDetector(path, max(1, self.threads))
+                threads = max(1, self.threads)
+                self._ncnn = NcnnDetector(path, threads)
                 self.class_names = self._ncnn.class_names
-                self.fixed_imgsz = self._ncnn.imgsz
+                self.fixed_imgsz = None if self._ncnn.dynamic else self._ncnn.imgsz
                 self.backend = "NCNN"
-                self._applied_threads = max(1, self.threads)
-                self._ncnn.detect(np.zeros((240, 320, 3), dtype=np.uint8), 0.5)  # warm-up
+                self._applied_threads = threads
+                self._ncnn.raw(np.zeros((240, 320, 3), dtype=np.uint8))  # warm up both branches
                 return
             except Exception as error:
+                self._ncnn = None
+                self.fixed_imgsz = None
+                self._applied_threads = 0
                 fallback = path.with_name(path.name.removesuffix("_ncnn_model") + ".pt")
                 if not fallback.exists():
                     raise
@@ -592,7 +674,7 @@ class InferenceWorker(threading.Thread):
 
     def _predict(self, frame: np.ndarray, confidence: float, imgsz: int) -> list[tuple[int, int, int, int, str, float]]:
         if self._ncnn is not None:
-            return self._ncnn.detect(frame, confidence, max_det=20)
+            return self._ncnn.detect(frame, confidence, max_det=20, imgsz=imgsz)
         result = self.model.predict(
             frame,
             conf=confidence,
@@ -632,12 +714,11 @@ class InferenceWorker(threading.Thread):
             try:
                 self._apply_threads()
                 detections = self._predict(frame, confidence, imgsz)
-                self.latency_ms = (time.perf_counter() - started) * 1000
-                self.error = ""
-                self._publish(generation, detections)
+                latency = (time.perf_counter() - started) * 1000
+                shape = self._ncnn.input_size if self._ncnn is not None else None
+                self._publish(InferenceResult(generation, detections, latency, shape))
             except Exception as error:
-                # Keep the worker alive; a single bad frame should not stop the AI.
-                self.error = str(error)
+                self._publish(InferenceResult(generation, [], 0.0, None, str(error)))
             finally:
                 self.busy = False
 
@@ -675,6 +756,13 @@ class RobotControlMonitor(tk.Tk):
         self.focal_length_px = focal_length if focal_length > 0 else None
         self.camera_index = max(0, as_int(settings.get("camera_index"), 0))
 
+        self.capture_mode = ""
+        if profile.name == "pi" and sys.platform.startswith("linux"):
+            requested = settings.get("capture_mode")
+            self.capture_mode = requested if isinstance(requested, str) and requested in PI_CAPTURE else next(iter(PI_CAPTURE))
+        self.capture_size = None
+        self.calibration_size = settings.get("calibration_size", [profile.camera_width, profile.camera_height])
+
         self.detecting = True
         self.estopped = False
         # launch-pi-remote.sh sets this. With no VNC viewer attached nobody can see the
@@ -690,13 +778,16 @@ class RobotControlMonitor(tk.Tk):
         self.hit_until = 0.0
         self.max_missing_frames = 3
         self.max_aspect_jump = 0.35
-        self.stabilizer = Stabilizer()
+        self.auto_tone = tk.BooleanVar(value=bool(settings.get("auto_tone", True)))
+        self.tone = PreviewTone()
+        self._canvas = None
 
         self.camera: CameraWorker | None = None
         self._retiring_camera: CameraWorker | None = None
         self.last_seq = 0
         self._camera_stream = 0
         self._inference_generation = 0
+        self.last_result: InferenceResult | None = None
         self._cam_state: tuple[bool, str] | None = None
         self._model_state = ""
         self._photo: ImageTk.PhotoImage | None = None
@@ -963,6 +1054,14 @@ class RobotControlMonitor(tk.Tk):
         self._button(camera_row, "RECONNECT", self.reconnect_camera, size=self.fs_small,
                      padx=8, pady=2).pack(side="right")
 
+        if self.capture_mode:
+            self.capture_choice = ttk.Combobox(inner, values=tuple(PI_CAPTURE), state="readonly")
+            self.capture_choice.set(self.capture_mode)
+            self.capture_choice.pack(fill="x")
+            self.capture_choice.bind("<<ComboboxSelected>>", self._change_capture)
+        self.capture_status = self._label(inner, "", color=MUTED, size=self.fs_small, anchor="w")
+        self.capture_status.pack(fill="x", pady=(2, 6))
+
         # Confidence.
         self.confidence_title = self._section(inner, f"CONFIDENCE  {self.confidence.get():.0%}", color=AMBER)
         self._scale(inner, 0.10, 0.95, 0.05, self.confidence, self._on_confidence)
@@ -981,6 +1080,9 @@ class RobotControlMonitor(tk.Tk):
                                   size=self.fs_small, padx=2, pady=2)
             button.pack(side="left", expand=True, fill="x", padx=1)
             self.imgsz_buttons[size] = button
+
+        self.input_status = self._label(inner, "", color=MUTED, size=self.fs_small, anchor="w")
+        self.input_status.pack(fill="x", pady=(0, 4))
 
         # Power: caps AI rate, display rate and CPU threads together.
         self._section(inner, "POWER")
@@ -1023,6 +1125,7 @@ class RobotControlMonitor(tk.Tk):
         # Toggles.
         self.stab_check = tk.BooleanVar(value=self.stabilize_enabled)
         self.guide_check = tk.BooleanVar(value=self.guide_enabled)
+        self._check(inner, "Auto shadow lift", self.auto_tone, self._schedule_save)
         self._check(inner, "Digital stabilization", self.stab_check, self._on_stab_check)
         self._check(inner, "Guide filter (middle third)", self.guide_check, self._on_guide_check)
 
@@ -1036,7 +1139,7 @@ class RobotControlMonitor(tk.Tk):
             inner, "", color=RED, size=self.fs_small, anchor="w", justify="left", wraplength=self.panel_width - 40
         )
         self.model_error_label.pack(fill="x")
-        self._label(inner, f"PROFILE  {self.profile.name.upper()}  ·  {self.profile.camera_width}×{self.profile.camera_height}",
+        self._label(inner, f"PROFILE  {self.profile.name.upper()}",
                     color=MUTED, size=self.fs_small, anchor="w").pack(fill="x", pady=(2, 8))
 
         self.panel_size_mm.trace_add("write", lambda *_args: self._schedule_save())
@@ -1133,7 +1236,8 @@ class RobotControlMonitor(tk.Tk):
         screen_h = self.winfo_screenheight()
         if self.kiosk:
             self.overrideredirect(True)
-            self.geometry(f"{screen_w}x{screen_h}+0+0")
+            self._kiosk_geometry = None
+            self._resize_kiosk()
             self.bind("<Map>", self._focus_kiosk)
             return
         width = min(self.profile.window[0], screen_w)
@@ -1143,6 +1247,27 @@ class RobotControlMonitor(tk.Tk):
         self.geometry(f"{width}x{height}+{x}+{y}")
         if self.fullscreen:
             self.attributes("-fullscreen", True)
+
+    def _resize_kiosk(self) -> None:
+        if self._closing:
+            return
+        geometry = None
+        try:
+            result = subprocess.run(
+                ["xrandr", "--current"], capture_output=True, text=True,
+                timeout=1, check=True,
+            )
+            geometry = hdmi_geometry(result.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if geometry is None:
+            geometry = (self.winfo_screenwidth(), self.winfo_screenheight(), 0, 0)
+        if geometry != self._kiosk_geometry:
+            width, height, x, y = geometry
+            self.geometry(f"{width}x{height}+{x}+{y}")
+            self._kiosk_geometry = geometry
+            print(f"Kiosk display: {width}x{height}+{x}+{y}", flush=True)
+        self.after(2000, self._resize_kiosk)
 
     def toggle_fullscreen(self) -> None:
         self.fullscreen = not self.fullscreen
@@ -1161,7 +1286,7 @@ class RobotControlMonitor(tk.Tk):
         self.last_seq = 0
         self._camera_stream = 0
         self._cam_state = None
-        self.stabilizer.reset()
+        self.tone = PreviewTone()
         self.conn_label.configure(text="● LINK", fg=AMBER)
         self._set_video_message("CAMERA CONNECTING…")
 
@@ -1171,6 +1296,8 @@ class RobotControlMonitor(tk.Tk):
             self._retiring_camera = self.camera
             self.camera = None
         self._reset_detections()
+        self.capture_size = None
+        self.capture_status.configure(text="")
         self._fps = 0.0
         self._render_count = 0
         self._fps_started = time.perf_counter()
@@ -1181,6 +1308,9 @@ class RobotControlMonitor(tk.Tk):
         self.selected_track = None
         self.hit_track = None
         self._inference_generation += 1
+        self.last_result = None
+        self.input_status.configure(text="")
+        self._next_inference = 0.0
         for pending in (self.inference.requests, self.inference.results):
             try:
                 pending.get_nowait()
@@ -1198,6 +1328,13 @@ class RobotControlMonitor(tk.Tk):
         self.start_camera(index)
         self._schedule_save()
 
+    def _change_capture(self, _event: tk.Event) -> None:
+        choice = self.capture_choice.get()
+        if choice in PI_CAPTURE and choice != self.capture_mode:
+            self.capture_mode = choice
+            self.reconnect_camera()
+            self._schedule_save()
+
     def reconnect_camera(self) -> None:
         if not self.estopped:
             self.start_camera(self.camera_index)
@@ -1206,7 +1343,7 @@ class RobotControlMonitor(tk.Tk):
         if stream != self._camera_stream:
             self._camera_stream = stream
             self._reset_detections()
-            self.stabilizer.reset()
+            self.tone = PreviewTone()
             self._fps = 0.0
             self._render_count = 0
             self._fps_started = time.perf_counter()
@@ -1262,16 +1399,16 @@ class RobotControlMonitor(tk.Tk):
             self._sync_model()
             if self.camera is None and (self._retiring_camera is None or not self._retiring_camera.is_alive()):
                 self._retiring_camera = None
-                self.camera = CameraWorker(self.camera_index, self.profile)
+                self.camera = CameraWorker(self.camera_index, self.profile, self.capture_mode)
                 self.camera.decode_fps = self._effective_power().render_fps
+                self.camera.stabilize = self.stabilize_enabled
                 self.camera.start()
             if self.camera is not None:
                 stream, connected, message, seq, frame = self.camera.latest()
                 self._sync_camera(stream, connected, message)
                 if frame is not None and seq != self.last_seq:
                     self.last_seq = seq
-                    if self.stabilize_enabled:
-                        frame = self.stabilizer.apply(frame)
+                    self.capture_size = [frame.shape[1], frame.shape[0]]
                     if self.detecting:
                         self._submit_inference(frame)
                     self._render(frame)
@@ -1288,16 +1425,18 @@ class RobotControlMonitor(tk.Tk):
         self.after(delay, self._tick)
 
     def _submit_inference(self, frame: np.ndarray) -> None:
-        # Only hand over a frame when the worker is idle and the power mode allows it,
-        # so the AI never runs back-to-back on stale frames.
-        if self.inference.state != "ready" or self.inference.busy or not self.inference.requests.empty():
-            return
-        now = time.monotonic()
-        if now < self._next_inference:
+        if self.inference.state != "ready":
             return
         hz = self._effective_power().ai_hz
-        self._next_inference = now + (1.0 / hz if hz > 0 else 0.0)
-        self.inference.submit(self._inference_generation, frame, float(self.confidence.get()), self.inference_size)
+        if hz > 0:
+            if self.inference.busy or not self.inference.requests.empty():
+                return
+            now = time.monotonic()
+            if now < self._next_inference:
+                return
+            self._next_inference = now + 1.0 / hz
+        # PERF replaces the single pending frame even during inference.
+        self.inference.submit(self._inference_generation, frame, float(self.confidence.get()), self._model_imgsz())
 
     def _sync_model(self) -> None:
         state = self.inference.state
@@ -1326,18 +1465,33 @@ class RobotControlMonitor(tk.Tk):
         elif state == "error":
             ai_text = "AI ERR"
         else:
-            ai_text = f"AI {self.inference.latency_ms:.0f}ms"
+            ai_text = "AI --"
         self.ai_label.configure(text=ai_text, fg=RED if state == "error" else MUTED)
 
     def _update_hud(self) -> None:
         self.fps_label.configure(text=f"FPS {self._fps:4.1f}")
+        info = ""
+        if self.camera and self.camera.connected and self.capture_size:
+            w, h = self.capture_size
+            info = f"{w}×{h} {self.camera.format_label} · {self.camera.decode_ms:.1f} ms"
+        self.capture_status.configure(text=info)
         if self.inference.state == "ready":
-            if self.inference.error:
+            result = self.last_result
+            message = ""
+            detail = ""
+            if result is None:
+                self.ai_label.configure(text="AI --", fg=MUTED)
+                if self.detecting and self.capture_size:
+                    detail = f"AI {self._model_imgsz()} · waiting…"
+            elif result.error:
                 self.ai_label.configure(text="AI ERR", fg=RED)
-                message = f"INFERENCE ERROR\n{self.inference.error[:180]}"
+                message = f"INFERENCE ERROR\n{result.error[:180]}"
             else:
-                self.ai_label.configure(text=f"AI {self.inference.latency_ms:.0f}ms", fg=MUTED)
-                message = ""
+                self.ai_label.configure(text=f"AI {result.latency_ms:.0f}ms", fg=MUTED)
+                if result.input_size:
+                    w, h = result.input_size
+                    detail = f"INPUT {w}×{h} · {result.latency_ms:.0f} ms"
+            self.input_status.configure(text=detail)
             if self.model_error_label.cget("text") != message:
                 self.model_error_label.configure(text=message)
         count = len(self.visible_tracks)
@@ -1371,11 +1525,12 @@ class RobotControlMonitor(tk.Tk):
     # -------------------------------------------------------------- inference
     def _consume_results(self) -> None:
         try:
-            generation, detections = self.inference.results.get_nowait()
+            result = self.inference.results.get_nowait()
         except queue.Empty:
             return
-        if generation == self._inference_generation:
-            self._update_tracks(detections)
+        if result.generation == self._inference_generation:
+            self.last_result = result
+            self._update_tracks(result.detections)
 
     @staticmethod
     def _iou(first: tuple[int, int, int, int], second: tuple[int, int, int, int]) -> float:
@@ -1464,7 +1619,15 @@ class RobotControlMonitor(tk.Tk):
         if crop.size == 0:
             return
         interpolation = cv2.INTER_AREA if (x1 - x0) > width else cv2.INTER_LINEAR
-        canvas = cv2.resize(crop, (width, height), interpolation=interpolation)
+        # Apply the lookup table on the smaller side of the resize. A crop
+        # aliases the AI input, so only the display canvas may be changed in place.
+        auto_tone = self.auto_tone.get()
+        if auto_tone and width > crop.shape[1]:
+            crop = self.tone.apply(crop, in_place=False)
+        canvas = cv2.resize(crop, (width, height), dst=self._canvas, interpolation=interpolation)
+        self._canvas = canvas
+        if auto_tone and width <= crop.shape[1]:
+            self.tone.apply(canvas)
 
         visible = self._visible_tracks(frame_h)
         self.visible_tracks = visible
@@ -1620,7 +1783,8 @@ class RobotControlMonitor(tk.Tk):
 
     def toggle_stabilization(self) -> None:
         self.stabilize_enabled = not self.stabilize_enabled
-        self.stabilizer.reset()
+        if self.camera is not None:
+            self.camera.stabilize = self.stabilize_enabled
         self.stab_check.set(self.stabilize_enabled)
         self._paint_toggles()
         self._schedule_save()
@@ -1651,7 +1815,10 @@ class RobotControlMonitor(tk.Tk):
             self._flash_hint(f"NCNN MODEL IS FIXED AT {self.inference.fixed_imgsz}px "
                              "(export_pi_model.py --imgsz)", AMBER)
             return
+        if size == self.inference_size:
+            return
         self.inference_size = size
+        self._reset_detections()
         self.ai_btn.configure(text=f"AI {size}")
         self._refresh_choices()
         self._schedule_save()
@@ -1742,18 +1909,14 @@ class RobotControlMonitor(tk.Tk):
             self._apply_power()
 
     def _refresh_choices(self) -> None:
-        for size, button in self.imgsz_buttons.items():
-            active = size == self.inference_size
-            button.configure(bg=CYAN if active else PANEL_ALT, fg=DARK if active else TEXT,
-                             activebackground=CYAN if active else PANEL_ALT,
-                             activeforeground=DARK if active else TEXT)
         fixed = self.inference.fixed_imgsz
         for size, button in self.imgsz_buttons.items():
-            if fixed:
-                active = size == fixed
-                button.configure(state="normal" if active else "disabled",
-                                 bg=CYAN if active else PANEL, fg=DARK if active else LINE,
-                                 activebackground=CYAN if active else PANEL)
+            active = size == self._model_imgsz()
+            enabled = fixed is None or active
+            button.configure(state="normal" if enabled else "disabled",
+                             bg=CYAN if active else PANEL_ALT, fg=DARK if active else TEXT,
+                             activebackground=CYAN if active else PANEL_ALT,
+                             activeforeground=DARK if active else TEXT)
         for name, button in self.power_buttons.items():
             active = name == self.power_mode
             button.configure(bg=GREEN if active else PANEL_ALT, fg=DARK if active else TEXT,
@@ -1766,6 +1929,7 @@ class RobotControlMonitor(tk.Tk):
         except ValueError:
             return
         self.confidence_title.configure(text=f"CONFIDENCE  {confidence:.0%}")
+        self._reset_detections()
         self._schedule_save()
 
     def _on_aspect(self, value: str) -> None:
@@ -1778,7 +1942,8 @@ class RobotControlMonitor(tk.Tk):
 
     def _on_stab_check(self) -> None:
         self.stabilize_enabled = bool(self.stab_check.get())
-        self.stabilizer.reset()
+        if self.camera is not None:
+            self.camera.stabilize = self.stabilize_enabled
         self._paint_toggles()
         self._schedule_save()
 
@@ -1810,6 +1975,7 @@ class RobotControlMonitor(tk.Tk):
             self._flash_hint("DISTANCE: TARGET TOO SMALL", RED)
             return
         self.focal_length_px = pixel_side * known_range / panel_size
+        self.calibration_size = self.capture_size
         self._flash_hint(f"CALIBRATED  {self._format_distance(known_range)}", GREEN)
         self._schedule_save()
 
@@ -1818,6 +1984,10 @@ class RobotControlMonitor(tk.Tk):
         if self.focal_length_px is None or panel_size is None or width <= 0 or height <= 0:
             return None
         pixel_side = float(np.sqrt(width * height))
+        # A different camera mode can crop the sensor. Do not silently reuse
+        # pixel calibration until the original size is restored or recalibrated.
+        if self.capture_size != self.calibration_size:
+            return None
         return self.focal_length_px * panel_size / pixel_side
 
     @staticmethod
@@ -1895,10 +2065,13 @@ class RobotControlMonitor(tk.Tk):
             "power_mode": self.power_mode,
             "guide": self.guide_enabled,
             "stabilization": self.stabilize_enabled,
+            "auto_tone": self.auto_tone.get(),
             "panel_size_mm": self.panel_size_mm.get(),
             "known_range_mm": self.calibration_distance_mm.get(),
             "focal_length_px": self.focal_length_px,
             "camera_index": self.camera_index,
+            "capture_mode": self.capture_mode,
+            "calibration_size": self.calibration_size,
         }
         try:
             SETTINGS_PATH.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -1985,7 +2158,8 @@ class RobotControlMonitor(tk.Tk):
         if self._retiring_camera is not None:
             self._retiring_camera.join(timeout=0.6)
         if self.inference.is_alive():
-            self.inference.join(timeout=0.3)
+            # A 960px NCNN pass can still be in native code when Tk closes.
+            self.inference.join(timeout=4.0 if self.inference.busy else 0.3)
         if pygame is not None:
             try:
                 pygame.quit()
