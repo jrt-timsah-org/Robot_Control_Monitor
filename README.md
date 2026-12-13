@@ -54,6 +54,30 @@ Pi 4 / Pi 5 と **Raspberry Pi OS Lite 64-bit（Bookworm / Trixie）** を想定
 
 同梱の NCNN 版モデル（`models/robot_panel/best_ncnn_model/`）を `ncnn` で動かします。`setup-pi.sh` と接続ランチャーの準備処理が `ncnn` もインストールします。
 
+### Raspberry Pi の電源投入時に HDMI へ全画面表示
+
+`admin` ユーザーで `/home/admin/Robot_Control_Monitor` に配置し、初回セットアップを済ませてから、SSH で以下を実行します。既存の仮想画面は停止します。tty1 はモニター専用になります。
+
+```bash
+cd /home/admin/Robot_Control_Monitor
+sudo apt-get install -y tigervnc-scraping-server
+sudo install -m 644 robot-monitor.service /etc/systemd/system/
+sudo systemctl daemon-reload
+./launch-pi-remote.sh --stop
+# カメラ単独表示を導入済みの場合のみ停止
+if systemctl cat camera-hdmi.service >/dev/null 2>&1; then
+    sudo systemctl disable --now camera-hdmi.service
+fi
+sudo systemctl disable --now getty@tty1.service
+sudo systemctl enable --now robot-monitor.service
+./launch-pi-remote.sh --status
+```
+
+HDMI 表示中は SSH 経由の VNC でも同じ画面を操作できます。VNC の TCP ポートは開きません。ビューアを閉じてもカメラは動作し、アプリを終了すると約5秒後に再起動します。以下の仮想画面用メニューの停止・再起動操作は HDMI 表示には使えません。
+
+- 再起動するには `sudo systemctl restart robot-monitor.service` を実行します。
+- 自動起動を解除するには `sudo systemctl disable --now robot-monitor.service` を実行し、`sudo systemctl enable --now getty@tty1.service` でコンソールに戻します。以前のカメラ単独表示へ戻す場合は tty1 のコンソールの代わりに `sudo systemctl enable --now camera-hdmi.service` を実行します。
+
 ### オフラインでセットアップ
 
 Pi 向けの `.deb` を `offline/debs/` に、対応する Python の wheel を `offline/wheels/` に置いた状態で `./setup-offline.sh` を実行します。手元のファイルを直接インストールするので、セットアップは SSH からでも実行できます。
